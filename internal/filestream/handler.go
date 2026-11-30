@@ -56,9 +56,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var req fileStreamRequest
 	if err := json.Unmarshal(body, &req); err != nil {
+		// Agent: 解析失败也输出原始 URL 和原始正文，且不写 Authorization。
+		logReceivedParams(r, body)
 		http.Error(w, fmt.Sprintf("parse body: %v", err), http.StatusBadRequest)
 		return
 	}
+	// Agent: 入库前按收到的字节输出原始 URL 和原始 JSON，不拆字段。
+	logReceivedParams(r, body)
 
 	for filename, file := range req.Files {
 		switch {
@@ -149,4 +153,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		"exitcode": nil,
 		"limits":   map[string]any{},
 	})
+}
+
+// logReceivedParams 按收到的样子输出本次采集的 URL 和 JSON 正文。不解析字段，不写 Authorization。
+// logReceivedParams logs this collection request's URL and JSON body as received. It does not parse fields or log Authorization.
+func logReceivedParams(r *http.Request, body []byte) {
+	// Agent: 第一段是请求行里的原始地址，第二段是正文原字节，避免不同客户端的格式被整理掉。
+	log.Printf("[filestream]\n%s\n%s", rawRequestURL(r), body)
+}
+
+// rawRequestURL 返回请求行中的原始 URI，并在前面保留本次请求的 Host。不解码 path 或 query。
+// rawRequestURL returns the raw request-line URI, preceded by this request's Host. It does not decode the path or query.
+func rawRequestURL(r *http.Request) string {
+	// Agent: RequestURI 保持客户端的编码、参数顺序和 query，不用解析后的路径字段。
+	uri := r.RequestURI
+	if uri == "" && r.URL != nil {
+		uri = r.URL.RequestURI()
+	}
+	if r.Host == "" || strings.Contains(uri, "://") {
+		return uri
+	}
+	return r.Host + uri
 }
