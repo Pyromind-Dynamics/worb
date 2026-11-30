@@ -271,6 +271,8 @@ func (db *DB) flushLogs(runID string, logs []logItem) error {
 	return nil
 }
 
+// GetHistoryKeys 返回这个 run 的指标名。define_metric 标成 hidden 的名字不返回。
+// GetHistoryKeys returns a run's metric names. Names marked hidden by define_metric are omitted.
 func (db *DB) GetHistoryKeys(runID string) ([]string, error) {
 	rows, err := db.Query(db.SQL(SQLSelectRunKeys), runID)
 	if err != nil {
@@ -286,7 +288,25 @@ func (db *DB) GetHistoryKeys(runID string) ([]string, error) {
 		}
 		keys = append(keys, k)
 	}
-	return keys, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Agent: hidden 只影响图表和键列表，不删库里的值。
+	rules, err := db.metricRulesForRun(runID)
+	if err != nil {
+		return nil, err
+	}
+	if rules.empty() {
+		return keys, nil
+	}
+	visible := keys[:0]
+	for _, key := range keys {
+		if rules.hidden(key) {
+			continue
+		}
+		visible = append(visible, key)
+	}
+	return visible, nil
 }
 
 // isSQLiteBusy 同时识别 SQLite 锁和 MySQL 的死锁、锁等待超时。
@@ -382,10 +402,26 @@ type ScalarPoint struct {
 	Index int      `json:"i"`
 }
 
+// StreamHistoryScalars 按 run 流出标量。有 define_metric 时，自定义横轴的 s 换成横轴指标的值。
+// StreamHistoryScalars streams scalars for one run. With define_metric, a custom axis replaces s with that metric's value.
 func (db *DB) StreamHistoryScalars(runID string, maxPoints int, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
 	if len(filterKeys) == 0 {
 		return nil
 	}
+	// Agent: 没有 m 的 run 继续用内部 step，不改原来的过滤和分桶。
+	rules, err := db.metricRulesForRun(runID)
+	if err != nil {
+		return err
+	}
+	if rules.empty() {
+		return db.streamHistoryScalarsStored(runID, maxPoints, filterKeys, xMin, xMax, emit)
+	}
+	return db.streamHistoryScalarsAxis(runID, rules, maxPoints, filterKeys, xMin, xMax, emit)
+}
+
+// streamHistoryScalarsStored 按库里的 x_step/step 流出标量。
+// streamHistoryScalarsStored streams scalars using the stored x_step/step.
+func (db *DB) streamHistoryScalarsStored(runID string, maxPoints int, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
 
 	needsBucket := false
 	bucketSize := 1
@@ -466,6 +502,136 @@ func (db *DB) streamKeyScalars(runID, key string, needsBucket bool, bucketSize i
 	return rows.Err()
 }
 
+// streamHistoryScalarsAxis 对命中自定义横轴的指标替换 s，其余指标仍走原来的内部 step。
+// streamHistoryScalarsAxis replaces s for metrics that use a custom axis. Other metrics keep the internal step.
+func (db *DB) streamHistoryScalarsAxis(runID string, rules metricRules, maxPoints int, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
+	var plainBucketReady bool
+	var plainBucket boolBucket
+	boundsCache := map[string]axisStepBounds{}
+	for _, key := range filterKeys {
+		// Agent: hidden 的指标不进入三个画图接口。
+		if rules.hidden(key) {
+			continue
+		}
+		axis, custom := rules.stepMetric(key)
+		if !custom {
+			if !plainBucketReady {
+				var err error
+				plainBucket, err = db.scalarBucket(runID, maxPoints, xMin, xMax)
+				if err != nil {
+					return err
+				}
+				plainBucketReady = true
+			}
+			if err := db.streamKeyScalars(runID, key, plainBucket.needs, plainBucket.size, xMin, xMax, emit); err != nil {
+				return err
+			}
+			continue
+		}
+		bounds, ok := boundsCache[axis]
+		if !ok {
+			var err error
+			bounds, err = db.axisStepBounds(runID, axis, xMin, xMax)
+			if err != nil {
+				return err
+			}
+			boundsCache[axis] = bounds
+		}
+		if !bounds.ok {
+			continue
+		}
+		lo := float64(bounds.lo)
+		hi := float64(bounds.hi)
+		bucket, err := db.scalarBucket(runID, maxPoints, &lo, &hi)
+		if err != nil {
+			return err
+		}
+		if err := db.streamKeyOnAxis(runID, key, axis, bucket, bounds, xMin, xMax, emit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// boolBucket 是一次查询要不要分桶，以及桶的大小。
+// boolBucket says whether a query downsamples and how wide each bucket is.
+type boolBucket struct {
+	needs bool
+	size  int
+}
+
+// scalarBucket 按内部 step 的个数决定分桶，和原来的 maxPoints 规则相同。
+// scalarBucket chooses buckets from the internal step count, using the existing maxPoints rule.
+func (db *DB) scalarBucket(runID string, maxPoints int, xMin, xMax *float64) (boolBucket, error) {
+	bucket := boolBucket{size: 1}
+	if maxPoints <= 0 {
+		return bucket, nil
+	}
+	totalRows, err := db.countRunSteps(runID, xMin, xMax)
+	if err != nil {
+		return boolBucket{}, err
+	}
+	if totalRows > maxPoints {
+		bucket.needs = true
+		bucket.size = totalRows / maxPoints
+		if bucket.size == 0 {
+			bucket.size = 1
+		}
+	}
+	return bucket, nil
+}
+
+// streamKeyOnAxis 用横轴指标在同一内部 step 上的值作为 s。没有横轴值的点不返回。
+// streamKeyOnAxis uses the axis metric at the same internal step as s. Points with no axis value are omitted.
+func (db *DB) streamKeyOnAxis(runID, key, axis string, bucket boolBucket, bounds axisStepBounds, xMin, xMax *float64, emit func(ScalarPoint) error) error {
+	if !bucket.needs {
+		values, err := db.loadAxisValues(runID, axis, bounds)
+		if err != nil {
+			return err
+		}
+		lo := float64(bounds.lo)
+		hi := float64(bounds.hi)
+		return db.streamKeyScalars(runID, key, false, 1, &lo, &hi, func(p ScalarPoint) error {
+			axisValue, ok := values[p.Index]
+			// Agent: 这一行没有横轴值，或者值不在页面传来的闭区间里，就不返回。
+			if !ok || !keepAxisValue(axisValue, xMin, xMax) {
+				return nil
+			}
+			p.Step = axisValue
+			return emit(p)
+		})
+	}
+	axisBuckets, err := db.loadAxisBuckets(runID, axis, bucket.size, bounds)
+	if err != nil {
+		return err
+	}
+	args := []interface{}{runID, key, bounds.lo, bounds.hi}
+	filter := " AND step >= ? AND step <= ?"
+	query := fmt.Sprintf(db.SQLScalarsBucketID(bucket.size), filter)
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int
+		var avg, mn, mx float64
+		if err := rows.Scan(&id, &avg, &mn, &mx); err != nil {
+			return err
+		}
+		axisAvg, ok := axisBuckets[id]
+		if !ok || !keepAxisValue(axisAvg.avg, xMin, xMax) {
+			continue
+		}
+		mnCopy, mxCopy := mn, mx
+		point := ScalarPoint{Key: key, Step: axisAvg.avg, Value: avg, Min: &mnCopy, Max: &mxCopy, Index: id * bucket.size}
+		if err := emit(point); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 type ProjectScalarPoint struct {
 	RunID   string   `json:"r"`
 	RunName string   `json:"n"`
@@ -509,6 +675,27 @@ func (db *DB) StreamProjectHistoryScalars(projectID string, maxPoints int, emit 
 	}
 
 	for _, ri := range runs {
+		// Agent: 有 define_metric 的 run 按自己的横轴换 s，不借用别的 run 的配置。
+		rules, err := db.metricRulesForRun(ri.id)
+		if err != nil {
+			return err
+		}
+		if !rules.empty() {
+			keys, err := db.GetHistoryKeys(ri.id)
+			if err != nil {
+				return err
+			}
+			err = db.StreamHistoryScalars(ri.id, maxPoints, keys, nil, nil, func(p ScalarPoint) error {
+				return emit(ProjectScalarPoint{
+					RunID: ri.id, RunName: ri.name, Key: p.Key, Step: p.Step, Value: p.Value,
+					Min: p.Min, Max: p.Max, Index: p.Index,
+				})
+			})
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		if !needsBucket {
 			rows, err := db.Query(db.SQL(SQLSelectScalarsByRun), ri.id)
 			if err != nil {
@@ -567,7 +754,14 @@ type HistogramPoint struct {
 	Values []float64 `json:"v"`
 }
 
+// StreamHistoryHistograms 流出直方图。自定义横轴的 s 换成横轴指标的值，没有该值的点不返回。
+// StreamHistoryHistograms streams histograms. A custom axis replaces s, and points with no axis value are omitted.
 func (db *DB) StreamHistoryHistograms(runID string, emit func(HistogramPoint) error) error {
+	rules, err := db.metricRulesForRun(runID)
+	if err != nil {
+		return err
+	}
+	axisValues := map[string]map[int]float64{}
 	rows, err := db.Query(db.SQL(SQLSelectHistogramsByRun), runID)
 	if err != nil {
 		return err
@@ -581,9 +775,29 @@ func (db *DB) StreamHistoryHistograms(runID string, emit func(HistogramPoint) er
 		if err := rows.Scan(&step, &key, &xStep, &binsStr, &valsStr); err != nil {
 			return err
 		}
+		// Agent: hidden 的直方图不返回。没有自定义横轴时仍用原来的 x_step。
+		if rules.hidden(key) {
+			continue
+		}
 		x := float64(step)
 		if xStep != nil {
 			x = *xStep
+		}
+		if axis, custom := rules.stepMetric(key); custom {
+			values, ok := axisValues[axis]
+			if !ok {
+				loaded, err := db.loadAxisValues(runID, axis, axisStepBounds{})
+				if err != nil {
+					return err
+				}
+				axisValues[axis] = loaded
+				values = loaded
+			}
+			axisValue, ok := values[step]
+			if !ok {
+				continue
+			}
+			x = axisValue
 		}
 		var bins, vals []float64
 		if json.Unmarshal([]byte(binsStr), &bins) != nil {

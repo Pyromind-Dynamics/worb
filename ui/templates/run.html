@@ -1466,7 +1466,7 @@ ORDER BY step LIMIT 20</textarea>
                     'Run name': item.name,
                     'Display name': item.displayName || undefined,
                     'Start time': item.createdAt,
-                    'Steps': item.steps,
+                    'Step Count': item.steps,
                 };
                 Object.keys(parentInfo).forEach(key => {
                     if (parentInfo[key] === undefined || parentInfo[key] === '') delete parentInfo[key];
