@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -108,6 +109,20 @@ func TestRunChartHistoryStartsAtLoggedStep(t *testing.T) {
 	}
 	if len(steps) != 10 || steps[0] != 31 || steps[len(steps)-1] != 40 {
 		t.Fatalf("history steps = %v, want 31..40", steps)
+	}
+
+	page, err := http.Get(ts.URL + "/projects/" + run.ProjectID)
+	if err != nil {
+		t.Fatalf("project page: %v", err)
+	}
+	defer page.Body.Close()
+	body, err := io.ReadAll(page.Body)
+	if err != nil {
+		t.Fatalf("project body: %v", err)
+	}
+	html := string(body)
+	if !strings.Contains(html, ">Max Step<") || !strings.Contains(html, ">40<") {
+		t.Fatalf("project page missing Max Step column: %s", html)
 	}
 
 	if os.Getenv("WORB_KEEP_UI") == "1" {

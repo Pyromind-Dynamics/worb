@@ -39,6 +39,12 @@ func (s *Server) uiProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	runs, _ := s.store.ListRuns(projectID)
+	// Agent: Max Step 只给这个表格用，失败时页面不继续用空格子冒充 0。
+	maxSteps, err := s.store.RunMaxSteps(runs)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	forkParentNames := map[string]string{}
 	forkParentIDs := map[string]string{}
 	forkSteps := map[string]string{}
@@ -81,6 +87,7 @@ func (s *Server) uiProject(w http.ResponseWriter, r *http.Request) {
 		"ForkParentNames": forkParentNames,
 		"ForkParentIDs":   forkParentIDs,
 		"ForkSteps":       forkSteps,
+		"MaxSteps":        maxSteps,
 	})
 }
 

@@ -109,6 +109,7 @@ func TestMySQLAllSQLStatements(t *testing.T) {
 		SQLSelectDeletedRuns,
 		SQLStorageUsage, SQLListRunsLite, SQLUpdateForkedRun, SQLInsertForkedRun,
 		SQLSelectAxisStepBounds, SQLSelectAxisStepProbe, SQLSelectScalarsBucketID,
+		SQLMaxStepsByRuns, SQLMaxValuesByRunKey,
 	}
 	for _, id := range ids {
 		query := db.SQL(id)
@@ -117,6 +118,9 @@ func TestMySQLAllSQLStatements(t *testing.T) {
 		}
 		// Agent: 带占位符的模板先填成可 Prepare 的形式。
 		query = strings.ReplaceAll(query, "{in}", "?,?,?")
+		// Agent: Max Step 的两条 IN 列表和 {in} 一样先填成可预编译的占位符。
+		query = strings.ReplaceAll(query, "{runs}", "?,?,?")
+		query = strings.ReplaceAll(query, "{keys}", "?,?,?")
 		query = strings.ReplaceAll(query, "{n}", "3")
 		query = strings.ReplaceAll(query, "{col}", "history_line_count")
 		if strings.Contains(query, "%s") {
