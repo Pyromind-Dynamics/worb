@@ -121,8 +121,8 @@ func TestRunChartHistoryStartsAtLoggedStep(t *testing.T) {
 		t.Fatalf("project body: %v", err)
 	}
 	html := string(body)
-	if !strings.Contains(html, ">Max Step<") || !strings.Contains(html, ">40<") {
-		t.Fatalf("project page missing Max Step column: %s", html)
+	if !strings.Contains(html, ">Step Count<") || strings.Contains(html, ">Steps<") || !strings.Contains(html, ">Max Step<") || !strings.Contains(html, ">40<") {
+		t.Fatalf("project page missing Step Count or Max Step column: %s", html)
 	}
 
 	if os.Getenv("WORB_KEEP_UI") == "1" {
