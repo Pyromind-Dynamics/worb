@@ -108,6 +108,7 @@ func TestMySQLAllSQLStatements(t *testing.T) {
 		SQLDeleteSysEvBatch, SQLDeleteConsBatch, SQLDeleteFilesBatch, SQLDeleteArtsBatch,
 		SQLSelectDeletedRuns,
 		SQLStorageUsage, SQLListRunsLite, SQLUpdateForkedRun, SQLInsertForkedRun,
+		SQLSelectAxisStepBounds, SQLSelectAxisStepProbe, SQLSelectScalarsBucketID,
 	}
 	for _, id := range ids {
 		query := db.SQL(id)

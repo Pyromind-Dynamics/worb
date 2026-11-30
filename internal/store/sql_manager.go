@@ -119,6 +119,10 @@ const (
 	SQLActiveRunsEmpty        SQLID = 225
 	SQLActiveRunsIn           SQLID = 226
 	SQLStorageUsage           SQLID = 227
+	// Agent: 自定义横轴把页面上的 xMin/xMax 收成内部 step 区间，再用主键点查。
+	SQLSelectAxisStepBounds  SQLID = 228
+	SQLSelectAxisStepProbe   SQLID = 229
+	SQLSelectScalarsBucketID SQLID = 230
 
 	SQLSelectDeletedRun     SQLID = 300
 	SQLSelectDeletedProject SQLID = 301
@@ -359,6 +363,13 @@ func (db *DB) SQLProjectScalarsBucket(bucketSize int) string {
 	return strings.ReplaceAll(db.SQL(SQLSelectScalarsBucketKey), "{n}", fmt.Sprintf("%d", bucketSize))
 }
 
+// SQLScalarsBucketID 拼带桶号的降采样查询。桶号用来和横轴指标的同一次分组对齐。
+// SQLScalarsBucketID builds a downsampling query that also returns the bucket id.
+func (db *DB) SQLScalarsBucketID(bucketSize int) string {
+	// Agent: 桶号与现有 step/n 分组相同，只是多返回这一列。
+	return strings.ReplaceAll(db.SQL(SQLSelectScalarsBucketID), "{n}", fmt.Sprintf("%d", bucketSize))
+}
+
 func loadSQLiteSQLs() {
 	sqliteSQLs = map[SQLID]string{
 		SQLCreateProjects: `CREATE TABLE IF NOT EXISTS projects (
@@ -487,6 +498,10 @@ func loadSQLiteSQLs() {
 		SQLActiveRunsEmpty:        `SELECT id FROM runs WHERE 1 = 0`,
 		SQLActiveRunsIn:           `SELECT id FROM runs WHERE id IN ({in}) AND deleted_at IS NULL`,
 		SQLStorageUsage:           storageUsageSQLSQLite,
+		// Agent: 横轴指标按主键 (run_id, key, step) 取端点和二分探测行。
+		SQLSelectAxisStepBounds:  `SELECT MIN(step), MAX(step) FROM history_scalars WHERE run_id = ? AND key = ?`,
+		SQLSelectAxisStepProbe:   `SELECT step, value FROM history_scalars WHERE run_id = ? AND key = ? AND step >= ? ORDER BY step LIMIT 1`,
+		SQLSelectScalarsBucketID: `SELECT step / {n}, AVG(value), MIN(value), MAX(value) FROM history_scalars WHERE run_id = ? AND key = ?%s GROUP BY step / {n} ORDER BY step / {n}`,
 
 		SQLSelectDeletedRun: `SELECT id FROM runs WHERE deleted_at IS NOT NULL LIMIT 1`,
 		// Agent: 按 id 排序取前 N 个软删 run。N 为暂缓中的 run 数加 1，保证至少有一个不在暂缓里的候选。
@@ -660,6 +675,10 @@ func loadMySQLSQLs() {
 		SQLActiveRunsEmpty:        `SELECT id FROM runs WHERE 1 = 0`,
 		SQLActiveRunsIn:           `SELECT id FROM runs WHERE id IN ({in}) AND deleted_at IS NULL`,
 		SQLStorageUsage:           storageUsageSQLMySQL,
+		// Agent: MySQL 的 key 要反引号，分桶用 DIV，和现有标量查询一致。
+		SQLSelectAxisStepBounds:  `SELECT MIN(step), MAX(step) FROM history_scalars WHERE run_id = ? AND ` + "`key`" + ` = ?`,
+		SQLSelectAxisStepProbe:   `SELECT step, value FROM history_scalars WHERE run_id = ? AND ` + "`key`" + ` = ? AND step >= ? ORDER BY step LIMIT 1`,
+		SQLSelectScalarsBucketID: `SELECT step DIV {n}, AVG(value), MIN(value), MAX(value) FROM history_scalars WHERE run_id = ? AND ` + "`key`" + ` = ?%s GROUP BY step DIV {n} ORDER BY step DIV {n}`,
 
 		SQLSelectDeletedRun: `SELECT id FROM runs WHERE deleted_at IS NOT NULL LIMIT 1`,
 		// Agent: 按 id 排序取前 N 个软删 run。N 为暂缓中的 run 数加 1，保证至少有一个不在暂缓里的候选。
