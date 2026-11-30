@@ -29,8 +29,8 @@ func TestRunMaxStepsUsesSingleCustomAxis(t *testing.T) {
 		map[string]any{"2": "*", "5": 1, "6": []int{1, 3}},
 	}), []map[string]any{
 		{"_step": 0.0, "train/loss": 1.0, "secret_step": 5.0},
-		{"_step": 1.0, "train/loss": 0.5, "secret_step": 15.0},
-		{"_step": 2.0, "train/loss": 0.2, "secret_step": 10.0},
+		{"_step": 335.0, "train/loss": 0.2, "secret_step": 211.0},
+		{"_step": 400.0, "secret_step": 180.0},
 	})
 	missing := insertNamedAxisRun(t, db, "max-step-one", "missing-axis", metricConfig(t, []any{
 		map[string]any{"2": "*", "4": "train/global_step"},
@@ -38,12 +38,13 @@ func TestRunMaxStepsUsesSingleCustomAxis(t *testing.T) {
 		{"_step": 0.0, "train/loss": 1.0},
 	})
 
-	cells := mustMaxSteps(t, db, []*Run{run, missing})
-	if cells[run.ID].Text != "15" || cells[run.ID].Sort != "15" || cells[run.ID].Missing || cells[run.ID].Title != "" {
+	cells := mustMaxSteps(t, db, []*Run{run})
+	if cells[run.ID] != (MaxStepCell{Text: "335 / 211", Title: "_step / secret_step", Sort: "335"}) {
 		t.Fatalf("single axis cell=%+v", cells[run.ID])
 	}
-	if cells[missing.ID] != (MaxStepCell{Missing: true}) {
-		t.Fatalf("missing axis cell=%+v", cells[missing.ID])
+	missingCells := mustMaxSteps(t, db, []*Run{missing})
+	if missingCells[missing.ID] != (MaxStepCell{Text: "0 / -", Title: "_step / train/global_step", Sort: "0"}) {
+		t.Fatalf("missing axis cell=%+v", missingCells[missing.ID])
 	}
 }
 
@@ -51,33 +52,33 @@ func TestRunMaxStepsAlignsMultipleAxes(t *testing.T) {
 	db := setupTestDB(t)
 	project := "max-step-many"
 	d := insertNamedAxisRun(t, db, project, "d", axesConfig(t, "eval/step", "train/global_step"), []map[string]any{
-		{"eval/step": 516.0, "train/global_step": 789.0},
+		{"_step": 4.0, "eval/step": 516.0, "train/global_step": 789.0},
 	})
 	e := insertNamedAxisRun(t, db, project, "e", axesConfig(t, "eval/step", "train/global_step"), []map[string]any{
-		{"eval/step": 10.0, "train/global_step": 20.0},
+		{"_step": 4.0, "eval/step": 10.0, "train/global_step": 20.0},
 	})
 	f := insertNamedAxisRun(t, db, project, "f", axesConfig(t, "train/global_step", "val/step"), []map[string]any{
-		{"train/global_step": 100.0, "val/step": 3000.0},
+		{"_step": 8.0, "train/global_step": 100.0, "val/step": 3000.0},
 	})
 	single := insertNamedAxisRun(t, db, project, "single", metricConfig(t, []any{
 		map[string]any{"2": "*", "4": "train/global_step"},
 	}), []map[string]any{
-		{"train/global_step": 25.0, "train/loss": 0.4},
+		{"_step": 3.0, "train/global_step": 25.0, "train/loss": 0.4},
 	})
 	blank := insertNamedAxisRun(t, db, project, "blank", axesConfig(t, "eval/step", "train/global_step"), nil)
 
 	cells := mustMaxSteps(t, db, []*Run{d, e, f, single, blank})
-	title := "eval/step / train/global_step / val/step"
-	if cells[d.ID] != (MaxStepCell{Text: "516 / 789 / -", Title: title, Sort: "516"}) {
+	title := "_step / eval/step / train/global_step / val/step"
+	if cells[d.ID] != (MaxStepCell{Text: "- / 516 / 789 / -", Title: title, Missing: true}) {
 		t.Fatalf("D cell=%+v", cells[d.ID])
 	}
-	if cells[e.ID] != (MaxStepCell{Text: "10 / 20 / -", Title: title, Sort: "10"}) {
+	if cells[e.ID] != (MaxStepCell{Text: "- / 10 / 20 / -", Title: title, Missing: true}) {
 		t.Fatalf("E cell=%+v", cells[e.ID])
 	}
-	if cells[f.ID] != (MaxStepCell{Text: "- / 100 / 3000", Title: title, Missing: true}) {
+	if cells[f.ID] != (MaxStepCell{Text: "- / - / 100 / 3000", Title: title, Missing: true}) {
 		t.Fatalf("F cell=%+v", cells[f.ID])
 	}
-	if cells[single.ID] != (MaxStepCell{Text: "25", Sort: "25"}) {
+	if cells[single.ID] != (MaxStepCell{Text: "3 / - / 25 / -", Title: title, Sort: "3"}) {
 		t.Fatalf("single cell=%+v", cells[single.ID])
 	}
 	if cells[blank.ID].Text != "" || !cells[blank.ID].Missing || cells[blank.ID].Title != title {
@@ -95,7 +96,7 @@ func TestRunMaxStepsCollapsesRepeatedAxis(t *testing.T) {
 		{"train/global_step": 12.0},
 	})
 	cells := mustMaxSteps(t, db, []*Run{run})
-	if cells[run.ID] != (MaxStepCell{Text: "12", Sort: "12"}) {
+	if cells[run.ID] != (MaxStepCell{Text: "- / 12", Title: "_step / train/global_step", Missing: true}) {
 		t.Fatalf("repeated axis cell=%+v", cells[run.ID])
 	}
 }

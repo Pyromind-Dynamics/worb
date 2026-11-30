@@ -6,6 +6,10 @@ import (
 	"strings"
 )
 
+// unreplacedAxis 是没有被 define_metric 换掉的横坐标，对应 history 里的内部 step。
+// unreplacedAxis is the x-axis that define_metric did not replace. It is the internal history step.
+const unreplacedAxis = "_step"
+
 // MaxStepCell 是项目页 Runs 表里一个 run 的 Max Step 格子。
 // MaxStepCell is one run's Max Step cell on the project Runs table.
 type MaxStepCell struct {
@@ -24,29 +28,43 @@ func (db *DB) RunMaxSteps(runs []*Run) (map[string]MaxStepCell, error) {
 	}
 	// Agent: 先只解析已经读出的 config，不按 run 再查库。
 	axes := make([]runAxis, len(runs))
-	for i, run := range runs {
-		axes[i] = runAxis{id: run.ID, names: axisNames(parseMetricRules(run.Config))}
-	}
-	positions := alignedAxes(axes)
 	plainIDs := make([]string, 0, len(runs))
 	axisIDs := make([]string, 0, len(runs))
-	keySet := map[string]struct{}{}
-	for _, item := range axes {
-		if len(item.names) == 0 {
-			plainIDs = append(plainIDs, item.id)
+	skip := map[string]map[string]struct{}{}
+	for i, run := range runs {
+		custom := axisNames(parseMetricRules(run.Config))
+		// Agent: 自定义横轴之外，带上没有被替换的 _step。
+		axes[i] = runAxis{id: run.ID, names: withUnreplaced(custom), custom: custom}
+		if len(custom) == 0 {
+			plainIDs = append(plainIDs, run.ID)
 			continue
 		}
-		axisIDs = append(axisIDs, item.id)
-		// Agent: 单个横轴只查自己的指标。多个横轴查这一张表对齐后的全部位置。
-		names := item.names
+		axisIDs = append(axisIDs, run.ID)
+		set := map[string]struct{}{}
+		for _, name := range custom {
+			set[name] = struct{}{}
+		}
+		skip[run.ID] = set
+	}
+	positions := alignedAxes(axes)
+	keySet := map[string]struct{}{}
+	for _, item := range axes {
+		if len(item.custom) == 0 {
+			continue
+		}
+		// Agent: 多个位置时按整表对齐后的横轴取 value 最大值。定义横轴的表不参加 _step。
+		names := item.custom
 		if len(item.names) >= 2 {
 			names = positions
 		}
 		for _, name := range names {
+			if name == unreplacedAxis {
+				continue
+			}
 			keySet[name] = struct{}{}
 		}
 	}
-	steps, err := db.maxInternalSteps(plainIDs)
+	plainSteps, err := db.maxInternalSteps(plainIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -58,15 +76,29 @@ func (db *DB) RunMaxSteps(runs []*Run) (map[string]MaxStepCell, error) {
 	if err != nil {
 		return nil, err
 	}
+	unreplaced, err := db.maxUnreplacedSteps(axisIDs, skip)
+	if err != nil {
+		return nil, err
+	}
 	for _, item := range axes {
-		cells[item.id] = maxStepCell(item.names, positions, steps[item.id], values[item.id])
+		internal := stepMax{value: plainSteps[item.id], ok: true}
+		if len(item.custom) > 0 {
+			internal = unreplaced[item.id]
+		}
+		cells[item.id] = maxStepCell(item.names, positions, internal, values[item.id])
 	}
 	return cells, nil
 }
 
 type runAxis struct {
-	id    string
-	names []string
+	id     string
+	names  []string
+	custom []string
+}
+
+type stepMax struct {
+	value int
+	ok    bool
 }
 
 // axisNames 收集这个 run 真正用作自定义横轴的指标名，并按名字的小写顺序排列。
@@ -88,6 +120,27 @@ func axisNames(rules metricRules) []string {
 	}
 	names := make([]string, 0, len(seen))
 	for name := range seen {
+		names = append(names, name)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		left, right := strings.ToLower(names[i]), strings.ToLower(names[j])
+		if left != right {
+			return left < right
+		}
+		return names[i] < names[j]
+	})
+	return names
+}
+
+// withUnreplaced 把没有被替换的 _step 和自定义横轴放在一起，并按名字的小写顺序排列。
+// withUnreplaced adds the unreplaced _step beside the custom axes and orders them by lower-case name.
+func withUnreplaced(custom []string) []string {
+	names := make([]string, 0, len(custom)+1)
+	names = append(names, unreplacedAxis)
+	for _, name := range custom {
+		if name == unreplacedAxis {
+			continue
+		}
 		names = append(names, name)
 	}
 	sort.Slice(names, func(i, j int) bool {
@@ -128,9 +181,13 @@ func alignedAxes(axes []runAxis) []string {
 
 // maxStepCell 把一个 run 的横轴最大值收成格子。只有一个数时不对齐，多个位置缺值用 "-"。
 // maxStepCell turns one run's axis maxima into a cell. A single number stays unaligned. A missing slot is "-".
-func maxStepCell(names, positions []string, internal int, values map[string]float64) MaxStepCell {
-	if len(names) == 0 {
-		text := formatMaxStep(float64(internal))
+func maxStepCell(names, positions []string, internal stepMax, values map[string]float64) MaxStepCell {
+	if len(names) == 0 || (len(names) == 1 && names[0] == unreplacedAxis) {
+		value := 0
+		if internal.ok {
+			value = internal.value
+		}
+		text := formatMaxStep(float64(value))
 		return MaxStepCell{Text: text, Sort: text}
 	}
 	if len(names) == 1 {
@@ -151,7 +208,17 @@ func maxStepCell(names, positions []string, internal int, values map[string]floa
 	firstMissing := true
 	var first float64
 	for i, name := range positions {
-		value, ok := values[name]
+		var value float64
+		var ok bool
+		// Agent: 没有被替换的横坐标用其他指标的内部 step。定义横轴的表已经排除。
+		if name == unreplacedAxis {
+			if internal.ok {
+				value = float64(internal.value)
+				ok = true
+			}
+		} else {
+			value, ok = values[name]
+		}
 		_, mine := own[name]
 		if !mine || !ok {
 			parts[i] = "-"
@@ -210,6 +277,63 @@ func (db *DB) maxInternalSteps(ids []string) (map[string]int, error) {
 			return nil, err
 		}
 		out[id] = step
+	}
+	return out, rows.Err()
+}
+
+// maxUnreplacedSteps 取这些 run 里没有被替换的横坐标最大值，并排除定义横轴的指标表。
+// maxUnreplacedSteps loads the unreplaced x-axis maximum, excluding metrics that define a custom x-axis.
+func (db *DB) maxUnreplacedSteps(ids []string, skip map[string]map[string]struct{}) (map[string]stepMax, error) {
+	out := map[string]stepMax{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	for _, id := range []SQLID{SQLMaxScalarStepByRunKey, SQLMaxHistStepByRunKey} {
+		byRun, err := db.maxStepByRunKey(ids, id)
+		if err != nil {
+			return nil, err
+		}
+		for runID, byKey := range byRun {
+			current := out[runID]
+			for key, step := range byKey {
+				// Agent: train/global_step 这类定义横轴的表不参与这一格的 _step。
+				if _, excluded := skip[runID][key]; excluded {
+					continue
+				}
+				if !current.ok || step > current.value {
+					current = stepMax{value: step, ok: true}
+				}
+			}
+			out[runID] = current
+		}
+	}
+	return out, nil
+}
+
+// maxStepByRunKey 按 run 和指标取出内部 step 的最大值。
+// maxStepByRunKey loads the maximum internal step for each run and metric.
+func (db *DB) maxStepByRunKey(ids []string, id SQLID) (map[string]map[string]int, error) {
+	out := map[string]map[string]int{}
+	query := sqlIn(db.SQL(id), "{in}", len(ids))
+	args := make([]any, len(ids))
+	for i, runID := range ids {
+		args[i] = runID
+	}
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var runID, key string
+		var step int
+		if err := rows.Scan(&runID, &key, &step); err != nil {
+			return nil, err
+		}
+		if out[runID] == nil {
+			out[runID] = map[string]int{}
+		}
+		out[runID][key] = step
 	}
 	return out, rows.Err()
 }

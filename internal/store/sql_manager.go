@@ -124,8 +124,10 @@ const (
 	SQLSelectAxisStepProbe   SQLID = 229
 	SQLSelectScalarsBucketID SQLID = 230
 	// Agent: 项目页 Max Step 一次取出一批 run 的内部 step 最大值和横轴指标最大值。
-	SQLMaxStepsByRuns    SQLID = 231
-	SQLMaxValuesByRunKey SQLID = 232
+	SQLMaxStepsByRuns        SQLID = 231
+	SQLMaxValuesByRunKey     SQLID = 232
+	SQLMaxScalarStepByRunKey SQLID = 233
+	SQLMaxHistStepByRunKey   SQLID = 234
 
 	SQLSelectDeletedRun     SQLID = 300
 	SQLSelectDeletedProject SQLID = 301
@@ -509,6 +511,9 @@ func loadSQLiteSQLs() {
 		SQLMaxStepsByRuns: `SELECT run_id, MAX(step) FROM run_steps WHERE run_id IN ({in}) GROUP BY run_id`,
 		// Agent: {runs} 和 {keys} 分开替换。一次分组取出这些 run 上这些横轴的最大值。
 		SQLMaxValuesByRunKey: `SELECT run_id, key, MAX(value) FROM history_scalars WHERE run_id IN ({runs}) AND key IN ({keys}) GROUP BY run_id, key`,
+		// Agent: {in} 按本次 run 数量替换。按指标取出内部 step 最大值，调用方再排除定义横轴的指标。
+		SQLMaxScalarStepByRunKey: `SELECT run_id, key, MAX(step) FROM history_scalars WHERE run_id IN ({in}) GROUP BY run_id, key`,
+		SQLMaxHistStepByRunKey:   `SELECT run_id, key, MAX(step) FROM history_histograms WHERE run_id IN ({in}) GROUP BY run_id, key`,
 
 		SQLSelectDeletedRun: `SELECT id FROM runs WHERE deleted_at IS NOT NULL LIMIT 1`,
 		// Agent: 按 id 排序取前 N 个软删 run。N 为暂缓中的 run 数加 1，保证至少有一个不在暂缓里的候选。
@@ -689,6 +694,9 @@ func loadMySQLSQLs() {
 		// Agent: 与 SQLite 同一条分组，MySQL 的 key 使用反引号。
 		SQLMaxStepsByRuns:    `SELECT run_id, MAX(step) FROM run_steps WHERE run_id IN ({in}) GROUP BY run_id`,
 		SQLMaxValuesByRunKey: `SELECT run_id, ` + "`key`" + `, MAX(value) FROM history_scalars WHERE run_id IN ({runs}) AND ` + "`key`" + ` IN ({keys}) GROUP BY run_id, ` + "`key`",
+		// Agent: {in} 按本次 run 数量替换。按指标取出内部 step 最大值，调用方再排除定义横轴的指标。
+		SQLMaxScalarStepByRunKey: `SELECT run_id, ` + "`key`" + `, MAX(step) FROM history_scalars WHERE run_id IN ({in}) GROUP BY run_id, ` + "`key`",
+		SQLMaxHistStepByRunKey:   `SELECT run_id, ` + "`key`" + `, MAX(step) FROM history_histograms WHERE run_id IN ({in}) GROUP BY run_id, ` + "`key`",
 
 		SQLSelectDeletedRun: `SELECT id FROM runs WHERE deleted_at IS NOT NULL LIMIT 1`,
 		// Agent: 按 id 排序取前 N 个软删 run。N 为暂缓中的 run 数加 1，保证至少有一个不在暂缓里的候选。
