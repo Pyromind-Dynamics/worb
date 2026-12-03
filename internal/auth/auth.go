@@ -163,14 +163,18 @@ func RequirePortalSession(next http.Handler) http.Handler {
 	})
 }
 
-// RequireIdentity gates training/write paths. It accepts the same identities
-// as before (Bearer key or portal cookie) and only rejects anonymous requests
-// in enforced mode.
+// RequireIdentity gates training/write paths. It accepts a gRPC-validated
+// Bearer key or a portal cookie, and rejects unauthenticated legacy requests
+// when portal JWT enforcement is active.
 func RequireIdentity(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if Enforced() && EntityFromContext(r.Context()) == "" {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
+		if Enforced() {
+			switch SourceFromContext(r.Context()) {
+			case SourceBearer, SourceCookie:
+			default:
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
