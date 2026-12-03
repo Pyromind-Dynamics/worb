@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/sarna/worb/internal/auth"
 	"github.com/sarna/worb/internal/store"
 )
 
@@ -31,6 +32,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	entity := chi.URLParam(r, "entity")
 	project := chi.URLParam(r, "project")
 	runName := chi.URLParam(r, "run")
+
+	if auth.Enforced() && entity != auth.EntityFromContext(r.Context()) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
 
 	proj, err := h.Store.EnsureProject(entity, project)
 	if err != nil {

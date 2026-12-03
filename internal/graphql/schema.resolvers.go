@@ -89,7 +89,13 @@ func (r *mutationResolver) UpsertBucket(ctx context.Context, input *UpsertBucket
 	if name != nil {
 		params.Name = *name
 	}
-	if entity != nil {
+	// Never trust a client-supplied entity when the request is authenticated.
+	// Training clients use a worb API key; Console requests arrive through the
+	// portal proxy with a verified portal JWT. Both produce an auth entity.
+	authEntity := auth.EntityFromContext(ctx)
+	if auth.Enforced() || authEntity != "local" {
+		params.Entity = authEntity
+	} else if entity != nil {
 		params.Entity = *entity
 	} else {
 		params.Entity = "local"
@@ -218,13 +224,33 @@ func (r *mutationResolver) UpsertBucket(ctx context.Context, input *UpsertBucket
 	}, nil
 }
 
+// resolveAuthEntity keeps artifact/run file mutations scoped to the
+// authenticated entity when auth is enforced.
+func resolveAuthEntity(ctx context.Context, requested string) (string, error) {
+	if !auth.Enforced() {
+		return requested, nil
+	}
+	authEntity := auth.EntityFromContext(ctx)
+	if authEntity == "" {
+		return "", fmt.Errorf("unauthorized")
+	}
+	if requested != "" && requested != authEntity {
+		return "", fmt.Errorf("forbidden")
+	}
+	return authEntity, nil
+}
+
 // CreateArtifact is the resolver for the createArtifact field.
 func (r *mutationResolver) CreateArtifact(ctx context.Context, input CreateArtifactInput) (*CreateArtifactPayload, error) {
 	projectName := "default"
 	if input.ProjectName != nil {
 		projectName = *input.ProjectName
 	}
-	proj, err := r.Store.EnsureProject(input.EntityName, projectName)
+	entityName, authErr := resolveAuthEntity(ctx, input.EntityName)
+	if authErr != nil {
+		return nil, authErr
+	}
+	proj, err := r.Store.EnsureProject(entityName, projectName)
 	if err != nil {
 		return nil, err
 	}
@@ -316,7 +342,11 @@ func (r *mutationResolver) CreateRunFiles(ctx context.Context, input CreateRunFi
 	if input.ProjectName != nil {
 		projectName = *input.ProjectName
 	}
-	proj, err := r.Store.EnsureProject(input.EntityName, projectName)
+	entityName, authErr := resolveAuthEntity(ctx, input.EntityName)
+	if authErr != nil {
+		return nil, authErr
+	}
+	proj, err := r.Store.EnsureProject(entityName, projectName)
 	if err != nil {
 		return nil, err
 	}
@@ -448,6 +478,16 @@ func (r *queryResolver) Project(ctx context.Context, name *string, entityName *s
 	if entityName != nil {
 		entity = *entityName
 	}
+	if auth.Enforced() {
+		authEntity := auth.EntityFromContext(ctx)
+		if authEntity == "" {
+			return nil, fmt.Errorf("unauthorized")
+		}
+		if entityName != nil && *entityName != authEntity {
+			return nil, fmt.Errorf("forbidden")
+		}
+		entity = authEntity
+	}
 
 	proj, err := r.Store.EnsureProject(entity, projectName)
 	if err != nil {
@@ -474,6 +514,16 @@ func (r *queryResolver) Model(ctx context.Context, name *string, entityName *str
 	entity := "local"
 	if entityName != nil {
 		entity = *entityName
+	}
+	if auth.Enforced() {
+		authEntity := auth.EntityFromContext(ctx)
+		if authEntity == "" {
+			return nil, fmt.Errorf("unauthorized")
+		}
+		if entityName != nil && *entityName != authEntity {
+			return nil, fmt.Errorf("forbidden")
+		}
+		entity = authEntity
 	}
 
 	proj, err := r.Store.EnsureProject(entity, projectName)
