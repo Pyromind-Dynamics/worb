@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -186,7 +187,12 @@ func (s *Server) Run() error {
 	}
 	if !auth.Enforced() && !auth.AllowLegacyAuth() && !auth.HasLookup() {
 		return logStartup("auth", fmt.Errorf(
-			"PORTAL_JWT_SECRET/PORTAL_JWT_SECRET_FILE and USER_GRPC_ADDR are not configured; set WORB_ALLOW_LEGACY_AUTH=true only for local single-user mode"))
+			"/etc/secrets/web_secret_key and USER_GRPC_ADDR are not configured; set WORB_ALLOW_LEGACY_AUTH=true only for local single-user mode"))
+	}
+	// legacy 的语义是“完全不做鉴权”，同时配置 gRPC 会放行匿名写请求。
+	if auth.AllowLegacyAuth() && auth.HasLookup() {
+		return logStartup("auth", fmt.Errorf(
+			"WORB_ALLOW_LEGACY_AUTH cannot be combined with USER_GRPC_ADDR; remove one of them"))
 	}
 	addr := fmt.Sprintf("%s:%d", s.config.Host, s.config.Port)
 	log.Printf("worb listening on http://%s (db: %s)", addr, s.config.DBEngine)
@@ -195,6 +201,9 @@ func (s *Server) Run() error {
 	}
 	if auth.HasLookup() {
 		log.Printf("wandb key lookup enabled")
+	}
+	if !auth.Enforced() && auth.HasLookup() {
+		log.Printf("WARNING: /etc/secrets/web_secret_key is not configured; portal cookie authentication is disabled and Console read paths will return 503")
 	}
 	if !auth.Enforced() && !auth.HasLookup() {
 		log.Printf("WARNING: running in legacy no-auth mode (WORB_ALLOW_LEGACY_AUTH=true)")
@@ -232,7 +241,7 @@ func (s *Server) authorizeProject(r *http.Request, projectID string) (*store.Pro
 	if err != nil {
 		return nil, false
 	}
-	if auth.Enforced() && project.Entity != auth.EntityFromContext(r.Context()) {
+	if auth.RequestScoped(r.Context()) && project.Entity != auth.EntityFromContext(r.Context()) {
 		return nil, false
 	}
 	return project, true
@@ -247,40 +256,86 @@ func (s *Server) authorizeRun(r *http.Request, runID string) (*store.Run, bool) 
 	if err != nil {
 		return nil, false
 	}
-	if auth.Enforced() && project.Entity != auth.EntityFromContext(r.Context()) {
+	if auth.RequestScoped(r.Context()) && project.Entity != auth.EntityFromContext(r.Context()) {
 		return nil, false
 	}
 	return run, true
 }
 
-func stripLeadingSQLComments(query string) string {
-	s := strings.TrimSpace(query)
-	for {
+// stripSQLComments removes line and block comments so a keyword cannot be
+// hidden behind a comment used as a token separator.
+func stripSQLComments(query string) string {
+	var b strings.Builder
+	b.Grow(len(query))
+	for i := 0; i < len(query); {
+		c := query[i]
 		switch {
-		case strings.HasPrefix(s, "--"):
-			idx := strings.IndexByte(s, '\n')
-			if idx < 0 {
-				return ""
+		case c == '\'' || c == '"' || c == '`':
+			quote := c
+			b.WriteByte(c)
+			i++
+			for i < len(query) {
+				b.WriteByte(query[i])
+				if query[i] == quote {
+					if i+1 < len(query) && query[i+1] == quote {
+						b.WriteByte(query[i+1])
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
 			}
-			s = strings.TrimSpace(s[idx+1:])
-		case strings.HasPrefix(s, "/*"):
-			idx := strings.Index(s, "*/")
-			if idx < 0 {
-				return ""
+		case c == '-' && i+1 < len(query) && query[i+1] == '-' &&
+			(i+2 == len(query) || query[i+2] <= ' '):
+			// MySQL 只在 -- 后面跟空白/控制字符时才当注释；--2 是两次负号。
+			for i < len(query) && query[i] != '\n' {
+				i++
 			}
-			s = strings.TrimSpace(s[idx+2:])
+			b.WriteByte(' ')
+		case c == '#':
+			for i < len(query) && query[i] != '\n' {
+				i++
+			}
+			b.WriteByte(' ')
+		case c == '/' && i+1 < len(query) && query[i+1] == '*':
+			i += 2
+			for i+1 < len(query) && !(query[i] == '*' && query[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(query) {
+				i += 2
+			}
+			b.WriteByte(' ')
 		default:
-			return s
+			b.WriteByte(c)
+			i++
 		}
 	}
+	return b.String()
 }
 
+var (
+	// SQL 词法里 `)DELETE`、`,LOAD_FILE(` 这类紧贴写法同样是独立 token，
+	// 因此用标识符边界匹配，而不是要求关键字两侧是空格。
+	readonlyBlockedClause = regexp.MustCompile(`(?i)(^|[^a-z0-9_$])(outfile|dumpfile|for\s+update|for\s+share|lock\s+in\s+share\s+mode)([^a-z0-9_$]|$)`)
+	readonlyBlockedFile   = regexp.MustCompile(`(?i)(^|[^a-z0-9_$])(load_file|load_extension|read_csv|read_csv_auto|read_parquet|read_text|read_blob)\s*\(`)
+	readonlyBlockedStmt   = regexp.MustCompile(`(?i)(^|[^a-z0-9_$])(insert|update|delete|replace|drop|alter|attach|detach|pragma|copy|load|install|merge|create|vacuum)([^a-z0-9_$]|$)`)
+)
+
 func isReadOnlyQuery(query string) bool {
-	s := stripLeadingSQLComments(query)
+	// MySQL executes /*! ... */ as SQL rather than as a comment; stripping it
+	// would hide a second statement from the checks below.
+	if strings.Contains(query, "/*!") {
+		return false
+	}
+	s := strings.TrimSpace(stripSQLComments(query))
 	if s == "" {
 		return false
 	}
-	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), ";"))
+	trimmed := strings.TrimSpace(strings.TrimSuffix(s, ";"))
+	// 分号只允许出现在末尾；多语句一律拒绝。
 	if strings.Contains(trimmed, ";") {
 		return false
 	}
@@ -288,16 +343,27 @@ func isReadOnlyQuery(query string) bool {
 	if len(fields) == 0 {
 		return false
 	}
+	// 归一化空白后做关键字判断；换行、Tab、/**/ 都可以作为 SQL 词间隔，
+	// 原始文本再看一遍，防止注释剥离被转义引号误导。
+	upper := " " + strings.ToUpper(strings.Join(fields, " ")) + " "
+	rawUpper := " " + strings.ToUpper(strings.Join(strings.Fields(query), " ")) + " "
+	for _, text := range []string{upper, rawUpper} {
+		if readonlyBlockedClause.MatchString(text) || readonlyBlockedFile.MatchString(text) {
+			return false
+		}
+	}
 	switch strings.ToUpper(fields[0]) {
-	case "SELECT", "EXPLAIN":
+	case "SELECT":
+		return true
+	case "EXPLAIN":
+		// EXPLAIN ANALYZE 在 MySQL 8.0.19+ 会真正执行被解释的语句。
+		if len(fields) > 1 && strings.EqualFold(fields[1], "ANALYZE") {
+			return false
+		}
 		return true
 	case "WITH":
-		upper := " " + strings.ToUpper(trimmed) + " "
-		for _, keyword := range []string{
-			" INSERT ", " UPDATE ", " DELETE ", " REPLACE ",
-			" DROP ", " ALTER ", " ATTACH ", " DETACH ", " PRAGMA ",
-		} {
-			if strings.Contains(upper, keyword) {
+		for _, text := range []string{upper, rawUpper} {
+			if readonlyBlockedStmt.MatchString(text) {
 				return false
 			}
 		}
@@ -343,11 +409,12 @@ func (s *Server) apiListRuns(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "project not found", http.StatusNotFound)
 		return
 	}
+	view := r.URL.Query().Get("view")
 	var (
 		runs []*store.Run
 		err  error
 	)
-	if r.URL.Query().Get("view") == "charts" {
+	if view == "charts" {
 		runs, err = s.store.ListRunsLite(projectID)
 	} else {
 		runs, err = s.store.ListRuns(projectID)
@@ -357,7 +424,36 @@ func (s *Server) apiListRuns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(runs)
+	// The charts view is intentionally lightweight (no Config); Max Step needs
+	// Config to resolve custom axes, so it is only added for the full list.
+	if view == "charts" {
+		json.NewEncoder(w).Encode(runs)
+		return
+	}
+	maxSteps, err := s.store.RunMaxSteps(runs)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	type runWithMaxStep struct {
+		*store.Run
+		MaxStep        string `json:"max_step,omitempty"`
+		MaxStepTitle   string `json:"max_step_title,omitempty"`
+		MaxStepSort    string `json:"max_step_sort,omitempty"`
+		MaxStepMissing bool   `json:"max_step_missing,omitempty"`
+	}
+	out := make([]runWithMaxStep, len(runs))
+	for i, run := range runs {
+		cell := maxSteps[run.ID]
+		out[i] = runWithMaxStep{
+			Run:            run,
+			MaxStep:        cell.Text,
+			MaxStepTitle:   cell.Title,
+			MaxStepSort:    cell.Sort,
+			MaxStepMissing: cell.Missing,
+		}
+	}
+	json.NewEncoder(w).Encode(out)
 }
 
 func (s *Server) apiGetRun(w http.ResponseWriter, r *http.Request) {
@@ -377,11 +473,20 @@ func (s *Server) apiGetPerf(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiGetPerfStorage(w http.ResponseWriter, r *http.Request) {
+	// 存储排行包含所有租户的项目名/run 名，多租户模式不对外暴露。
+	if auth.Enforced() {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(s.store.CachedStorageUsageSnapshot())
 }
 
 func (s *Server) apiGetPerfStorageFresh(w http.ResponseWriter, r *http.Request) {
+	if auth.Enforced() {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(s.store.FreshStorageUsageSnapshot())
 }
@@ -590,7 +695,30 @@ func (s *Server) apiGetHistograms(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// sqlConsoleEnabled keeps arbitrary read-only SQL behind an explicit opt-in
+// for local single-user debugging. Authenticated multi-tenant mode never
+// exposes it: any portal user could otherwise read every tenant's rows with
+// their own copied cookie.
+func sqlConsoleEnabled() bool {
+	return sqlConsoleAllowed(auth.Enforced(), auth.AllowLegacyAuth(), sqlConsoleFlag())
+}
+
+func sqlConsoleFlag() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("WORB_ENABLE_SQL_CONSOLE")), "true")
+}
+
+func sqlConsoleAllowed(enforced, legacy, flag bool) bool {
+	if enforced {
+		return false
+	}
+	return legacy || flag
+}
+
 func (s *Server) apiQuery(w http.ResponseWriter, r *http.Request) {
+	if !sqlConsoleEnabled() {
+		http.NotFound(w, r)
+		return
+	}
 	var req struct {
 		SQL string `json:"sql"`
 	}
@@ -623,7 +751,7 @@ func (s *Server) wandbProjectRedirect(w http.ResponseWriter, r *http.Request) {
 	entity := chi.URLParam(r, "entity")
 	projectName := chi.URLParam(r, "project")
 	project, err := s.store.GetProjectByName(entity, projectName)
-	if err != nil {
+	if err != nil || (auth.RequestScoped(r.Context()) && project.Entity != auth.EntityFromContext(r.Context())) {
 		http.Error(w, "project not found", http.StatusNotFound)
 		return
 	}
@@ -635,7 +763,7 @@ func (s *Server) wandbRunRedirect(w http.ResponseWriter, r *http.Request) {
 	projectName := chi.URLParam(r, "project")
 	runName := chi.URLParam(r, "runName")
 	project, err := s.store.GetProjectByName(entity, projectName)
-	if err != nil {
+	if err != nil || (auth.RequestScoped(r.Context()) && project.Entity != auth.EntityFromContext(r.Context())) {
 		http.Error(w, "project not found", http.StatusNotFound)
 		return
 	}
@@ -667,7 +795,7 @@ func (s *Server) handleFileUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid file id", http.StatusBadRequest)
 		return
 	}
-	if auth.Enforced() {
+	if auth.RequestScoped(r.Context()) {
 		stored, err := s.store.GetStoredFile(token)
 		if err != nil || stored.Entity != auth.EntityFromContext(r.Context()) {
 			http.Error(w, "file not found", http.StatusNotFound)
@@ -706,7 +834,7 @@ func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if auth.Enforced() && file.Entity != auth.EntityFromContext(r.Context()) {
+	if auth.RequestScoped(r.Context()) && file.Entity != auth.EntityFromContext(r.Context()) {
 		http.NotFound(w, r)
 		return
 	}

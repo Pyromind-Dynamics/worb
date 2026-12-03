@@ -96,6 +96,10 @@ type userClient struct {
 // OpenFromEnv 在启动时读取地址、证书和缓存时间，并拨出一条长连接。
 // OpenFromEnv reads the address, certificate, and cache TTL at startup and opens one long-lived connection.
 func OpenFromEnv() error {
+	// 本地单用户模式不配置 gRPC；显式 legacy 开关允许直接跳过。
+	if strings.TrimSpace(os.Getenv(envAddr)) == "" && AllowLegacyAuth() {
+		return nil
+	}
 	cfg, err := loadUserGRPCConfig(os.Getenv)
 	if err != nil {
 		// Agent: 地址或证书不满足时没有发起调用，单独记下没有校验。

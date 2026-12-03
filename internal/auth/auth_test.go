@@ -457,6 +457,19 @@ func TestGRPCStartupCheckLogs(t *testing.T) {
 	}
 }
 
+func TestOpenFromEnvSkipsLookupInLegacyMode(t *testing.T) {
+	t.Setenv(envAddr, "")
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "true")
+	SetLookup(nil)
+	t.Cleanup(func() { SetLookup(nil) })
+	if err := OpenFromEnv(); err != nil {
+		t.Fatalf("legacy mode must start without gRPC: %v", err)
+	}
+	if HasLookup() {
+		t.Fatal("legacy mode must not install a lookup")
+	}
+}
+
 // TestLookupCache 确认命中缓存直接返回，失败和过期都会重新调用。
 // TestLookupCache checks that a hit returns directly, while a failure or expiry calls again.
 func TestLookupCache(t *testing.T) {
@@ -531,9 +544,7 @@ func TestAllowLegacyAuth(t *testing.T) {
 }
 
 func TestMiddlewareCookiePreferredOverBearer(t *testing.T) {
-	t.Setenv("PORTAL_JWT_SECRET", "portal-secret")
-	t.Setenv("PORTAL_JWT_SECRET_FILE", "")
-	resetForTest()
+	usePortalSecret(t, "portal-secret")
 
 	fake := &fakeLookup{userID: "99"}
 	useLookup(t, fake)
@@ -559,9 +570,7 @@ func TestMiddlewareCookiePreferredOverBearer(t *testing.T) {
 }
 
 func TestRequirePortalSessionRejectsBearer(t *testing.T) {
-	t.Setenv("PORTAL_JWT_SECRET", "portal-secret")
-	t.Setenv("PORTAL_JWT_SECRET_FILE", "")
-	resetForTest()
+	usePortalSecret(t, "portal-secret")
 	useLookup(t, &fakeLookup{userID: "99"})
 
 	called := false
@@ -578,9 +587,7 @@ func TestRequirePortalSessionRejectsBearer(t *testing.T) {
 }
 
 func TestRequireIdentityRejectsLegacyInEnforcedMode(t *testing.T) {
-	t.Setenv("PORTAL_JWT_SECRET", "portal-secret")
-	t.Setenv("PORTAL_JWT_SECRET_FILE", "")
-	resetForTest()
+	usePortalSecret(t, "portal-secret")
 	useLookup(t, &fakeLookup{userID: "99"})
 
 	called := false
@@ -603,5 +610,58 @@ func TestRequireIdentityRejectsLegacyInEnforcedMode(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if !called || rec.Code != http.StatusNoContent {
 		t.Fatalf("bearer write status=%d called=%v", rec.Code, called)
+	}
+}
+
+func TestRequireIdentityRejectsAnonymousWhenLookupConfigured(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "")
+	useLookup(t, &fakeLookup{userID: "99"})
+
+	called := false
+	handler := Middleware(RequireIdentity(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		called = true
+	})))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/graphql", nil))
+	if called || rec.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous write status=%d called=%v", rec.Code, called)
+	}
+}
+
+func TestRequirePortalSessionFailsClosedWithoutSecret(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "")
+	useLookup(t, &fakeLookup{userID: "99"})
+
+	called := false
+	handler := Middleware(RequirePortalSession(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		called = true
+	})))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/projects", nil))
+	if called || rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("read status=%d called=%v", rec.Code, called)
+	}
+}
+
+func TestRequestScopedForBearerIdentityWithoutPortalSecret(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "")
+	useLookup(t, &fakeLookup{userID: "99"})
+
+	scoped := false
+	handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scoped = RequestScoped(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	req := httptest.NewRequest("GET", "/api/v1/viewer", nil)
+	req.Header.Set("Authorization", "Bearer key")
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+	if !scoped {
+		t.Fatal("bearer identity must be entity-scoped")
 	}
 }

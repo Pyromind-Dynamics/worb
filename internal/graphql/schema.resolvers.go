@@ -115,6 +115,8 @@ func (r *mutationResolver) UpsertBucket(ctx context.Context, input *UpsertBucket
 	}
 	// Agent: entity 固定为 Middleware 写入的 user_id，不使用客户端传入的 entity。
 	params.Entity = auth.EntityFromContext(ctx)
+	// 客户端带 id 更新已有 run 时，store 需要校验它属于当前 entity。
+	params.EnforceEntity = auth.RequestScoped(ctx)
 	if project != nil {
 		params.Project = *project
 	} else {
@@ -276,8 +278,34 @@ func (r *mutationResolver) CreateArtifact(ctx context.Context, input CreateArtif
 	}, nil
 }
 
+// artifactOwnedBy 要求按 id 操作 artifact 时属于当前 entity。
+func (r *mutationResolver) artifactOwnedBy(ctx context.Context, artifact *store.Artifact) bool {
+	if artifact == nil {
+		return false
+	}
+	if !auth.RequestScoped(ctx) {
+		return true
+	}
+	run, err := r.Store.GetRun(artifact.RunID)
+	if err != nil {
+		return false
+	}
+	project, err := r.Store.GetProject(run.ProjectID)
+	if err != nil {
+		return false
+	}
+	return project.Entity == auth.EntityFromContext(ctx)
+}
+
 // CommitArtifact is the resolver for the commitArtifact field.
 func (r *mutationResolver) CommitArtifact(ctx context.Context, input CommitArtifactInput) (*CommitArtifactPayload, error) {
+	artifact, err := r.Store.GetArtifact(input.ArtifactID)
+	if err != nil {
+		return nil, fmt.Errorf("find artifact: %w", err)
+	}
+	if !r.artifactOwnedBy(ctx, artifact) {
+		return nil, fmt.Errorf("artifact not found")
+	}
 	digest := ""
 	if input.Digest != nil {
 		digest = *input.Digest
@@ -301,6 +329,9 @@ func (r *mutationResolver) CreateArtifactManifest(ctx context.Context, input Cre
 	artifact, err := r.Store.GetArtifact(input.ArtifactID)
 	if err != nil {
 		return nil, fmt.Errorf("find artifact: %w", err)
+	}
+	if !r.artifactOwnedBy(ctx, artifact) {
+		return nil, fmt.Errorf("artifact not found")
 	}
 	name, err := store.CleanObjectName(input.Name)
 	if err != nil {
@@ -332,6 +363,9 @@ func (r *mutationResolver) CreateArtifactFiles(ctx context.Context, input Create
 	artifact, err := r.Store.GetArtifact(input.ArtifactID)
 	if err != nil {
 		return nil, fmt.Errorf("find artifact: %w", err)
+	}
+	if !r.artifactOwnedBy(ctx, artifact) {
+		return nil, fmt.Errorf("artifact not found")
 	}
 	// Agent: entity 是 Middleware 写入的 user_id。
 	entity := auth.EntityFromContext(ctx)

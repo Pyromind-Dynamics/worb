@@ -15,7 +15,8 @@ Local, single-binary server compatible with the standard `wandb` Python client. 
 ## Usage
 
 ```bash
-./worb
+# 本地单用户模式；没有 /etc/secrets/web_secret_key 时必须显式开启
+WORB_ALLOW_LEGACY_AUTH=true ./worb
 ```
 
 ```python
@@ -81,8 +82,8 @@ sudo systemctl daemon-reload
 sudo systemctl restart worb
 ```
 
-For production, do not enable that switch: configure `PORTAL_JWT_SECRET` or
-`PORTAL_JWT_SECRET_FILE` instead.
+For production, do not enable that switch: place the portal `web_secret_key` in
+`/etc/secrets/web_secret_key` (mode 0600), next to `db_passwd`.
 
 To customize flags (host, port, data dir), edit `/etc/systemd/system/worb.service` and restart:
 
@@ -101,7 +102,8 @@ docker run -v ~/.worb:/data -p 8080:8080 \
   ghcr.io/psarna/worb --data /data
 ```
 
-Production must provide the portal JWT secret instead; see “Portal JWT auth”.
+Production must mount the portal secret at `/etc/secrets/web_secret_key`; see
+“Portal JWT auth”.
 
 ## Build
 
@@ -122,21 +124,49 @@ make
 ## Portal JWT auth
 
 The Portal Console proxy forwards the portal `auth_token` cookie to worb.
-When `PORTAL_JWT_SECRET` (or `PORTAL_JWT_SECRET_FILE`) is set, worb verifies
+worb reads the portal `web_secret_key` from `/etc/secrets/web_secret_key`, the
+same secret volume that supplies `db_host` / `db_passwd` / `db_name`. The file
+must contain exactly the same single value the portal uses to sign
+`auth_token`; commas are part of the secret and are not treated as rotation
+separators. Restart both portal and worb after changing it.
+
+A missing file leaves portal JWT verification disabled. Console read paths then
+return `503` instead of silently falling back to an anonymous/local identity;
+Bearer-key SDK paths keep working. An existing but empty file is a startup
+error.
+
+When the secret is present, worb verifies
 the HS256 JWT, extracts `uid`, and scopes project/run queries to that entity.
+Tokens minted by the portal also carry an `env` claim, and the portal rejects a
+token minted for another environment. Tokens issued before the claim existed
+are still accepted until they expire. worb only enforces the claim when
+`WORB_TOKEN_ENVS` is set, so the common shared deployment (one worb serving
+prod/pre/pre2) needs no extra configuration. Set it to a comma-separated list
+to restrict which environments may use this worb.
 
 | Environment Variable | Required | Description |
 |----------------------|----------|-------------|
-| `PORTAL_JWT_SECRET` | No | Portal `web_secret_key`; enables enforcement |
-| `PORTAL_JWT_SECRET_FILE` | No | File containing the same secret (Kubernetes secret mount) |
 | `PORTAL_JWT_ISSUER` | No | Optional expected `iss` claim |
 | `PORTAL_JWT_AUDIENCE` | No | Optional expected `aud` claim |
+| `WORB_TOKEN_ENVS` | No | Optional allow-list of token environments; unset disables the check |
 | `WORB_ALLOW_LEGACY_AUTH` | No | `true` permits running with neither portal JWT nor gRPC lookup (local only) |
 
-Without `PORTAL_JWT_SECRET` / `PORTAL_JWT_SECRET_FILE`, worb still starts when
+Without `/etc/secrets/web_secret_key`, worb still starts when
 `USER_GRPC_ADDR` is configured (Bearer keys are validated by the user service).
-If neither is configured, startup fails unless `WORB_ALLOW_LEGACY_AUTH=true` is
-set for local single-user development.
+Console read paths return `503` until the secret is mounted. If neither is
+configured, startup fails unless `WORB_ALLOW_LEGACY_AUTH=true` is set for local
+single-user development.
+
+## SQL console
+
+`/api/query` is disabled by default because it can read the whole database.
+Enable it only for local single-user debugging with
+`WORB_ENABLE_SQL_CONSOLE=true` (or by running with
+`WORB_ALLOW_LEGACY_AUTH=true`). It is never available when portal JWT
+authentication is enforced: in that mode any logged-in tenant could otherwise
+read every tenant's rows. The portal proxy does not forward `/api/query`, and
+the Console hides its SQL tab unless built with `VITE_WORB_SQL_CONSOLE=true`
+while talking to worb directly.
 
 In enforced mode:
 

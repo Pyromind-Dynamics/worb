@@ -21,7 +21,7 @@ func init() {
 
 func (s *Server) uiIndex(w http.ResponseWriter, r *http.Request) {
 	var projects []*store.Project
-	if auth.Enforced() {
+	if auth.RequestScoped(r.Context()) {
 		projects, _ = s.store.ListProjects(auth.EntityFromContext(r.Context()))
 	} else {
 		projects, _ = s.store.ListAllProjects()
@@ -40,7 +40,7 @@ func (s *Server) uiIndex(w http.ResponseWriter, r *http.Request) {
 func (s *Server) uiProject(w http.ResponseWriter, r *http.Request) {
 	projectID := chi.URLParam(r, "projectID")
 	project, err := s.store.GetProject(projectID)
-	if err != nil || (auth.Enforced() && project.Entity != auth.EntityFromContext(r.Context())) {
+	if err != nil || (auth.RequestScoped(r.Context()) && project.Entity != auth.EntityFromContext(r.Context())) {
 		http.Redirect(w, r, "/?notfound="+r.URL.Path, http.StatusTemporaryRedirect)
 		return
 	}
@@ -105,7 +105,7 @@ func (s *Server) uiRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	project, _ := s.store.GetProject(run.ProjectID)
-	if auth.Enforced() && (project == nil || project.Entity != auth.EntityFromContext(r.Context())) {
+	if auth.RequestScoped(r.Context()) && (project == nil || project.Entity != auth.EntityFromContext(r.Context())) {
 		http.Redirect(w, r, "/?notfound="+r.URL.Path, http.StatusTemporaryRedirect)
 		return
 	}

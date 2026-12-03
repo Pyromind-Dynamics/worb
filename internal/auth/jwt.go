@@ -9,13 +9,20 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-const PortalCookieName = "auth_token"
+const (
+	PortalCookieName = "auth_token"
+	// defaultSecretsDir is the directory mounted from the Kubernetes secret.
+	defaultSecretsDir = "/etc/secrets"
+	// portalSecretFile holds the portal web_secret_key next to db_passwd.
+	portalSecretFile = "web_secret_key"
+)
 
 var blockedPortalTokenTypes = map[string]bool{
 	"password_reset":   true,
@@ -30,39 +37,39 @@ var (
 	portalSecretsErr  error
 )
 
-func loadPortalJWTSecrets() ([]string, error) {
-	values := make([]string, 0, 2)
-	add := func(raw string) {
-		for _, item := range strings.Split(raw, ",") {
-			item = strings.TrimSpace(item)
-			if item != "" {
-				values = append(values, item)
-			}
+// loadPortalJWTSecrets reads the portal web_secret_key from dir.
+// The file is mounted alongside db_passwd and must contain exactly the same
+// single value the portal uses to sign auth_token. Do not split on commas:
+// the portal signs with the whole stripped file content.
+// A missing file means portal JWT is not configured; an unreadable or empty
+// file is a startup error.
+func loadPortalJWTSecrets(dir string) ([]string, error) {
+	path := filepath.Join(dir, portalSecretFile)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
 		}
+		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	add(os.Getenv("PORTAL_JWT_SECRET"))
-
-	var fileErr error
-	if path := strings.TrimSpace(os.Getenv("PORTAL_JWT_SECRET_FILE")); path != "" {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			fileErr = err
-		} else {
-			add(string(data))
-		}
+	value := strings.TrimSpace(string(data))
+	if value == "" {
+		return nil, fmt.Errorf("%s is empty", path)
 	}
-	if len(values) == 0 && fileErr != nil {
-		return nil, fmt.Errorf("read PORTAL_JWT_SECRET_FILE: %w", fileErr)
-	}
-	return values, nil
+	return []string{value}, nil
 }
 
 // Init loads the portal JWT secrets once. Call it at startup; later calls are
 // no-ops. This prevents a transient secret-file read error from silently
 // disabling authentication at request time.
 func Init() error {
+	return InitDir(defaultSecretsDir)
+}
+
+// InitDir is Init with an explicit secrets directory, used by tests.
+func InitDir(dir string) error {
 	portalSecretsOnce.Do(func() {
-		portalSecrets, portalSecretsErr = loadPortalJWTSecrets()
+		portalSecrets, portalSecretsErr = loadPortalJWTSecrets(dir)
 	})
 	return portalSecretsErr
 }
@@ -92,6 +99,25 @@ type portalClaims struct {
 	Type   string          `json:"type"`
 	Iss    string          `json:"iss"`
 	Aud    json.RawMessage `json:"aud"`
+	Env    string          `json:"env"`
+}
+
+// acceptedTokenEnvs returns the environments whose tokens worb accepts.
+// It is an optional restriction: when WORB_TOKEN_ENVS is unset, tokens from
+// any environment are accepted (the common case where one worb serves several
+// portals). Set it to a comma-separated list to enforce isolation.
+func acceptedTokenEnvs() map[string]bool {
+	raw := strings.TrimSpace(os.Getenv("WORB_TOKEN_ENVS"))
+	if raw == "" {
+		return nil
+	}
+	accepted := map[string]bool{}
+	for _, item := range strings.Split(raw, ",") {
+		if env := strings.ToLower(strings.TrimSpace(item)); env != "" {
+			accepted[env] = true
+		}
+	}
+	return accepted
 }
 
 // VerifyPortalToken validates the portal auth_token (HS256) and returns its uid.
@@ -153,6 +179,11 @@ func VerifyPortalToken(token string) (string, error) {
 	}
 	if blockedPortalTokenTypes[strings.ToLower(strings.TrimSpace(claims.Type))] {
 		return "", fmt.Errorf("token type %q is not allowed", claims.Type)
+	}
+	// 新 token 带 env；旧 token 没有该字段时保持兼容。两侧都做去空白和大小写归一化。
+	claimEnv := strings.ToLower(strings.TrimSpace(claims.Env))
+	if accepted := acceptedTokenEnvs(); len(accepted) > 0 && claimEnv != "" && !accepted[claimEnv] {
+		return "", errors.New("token environment mismatch")
 	}
 
 	if issuer := strings.TrimSpace(os.Getenv("PORTAL_JWT_ISSUER")); issuer != "" && claims.Iss != issuer {

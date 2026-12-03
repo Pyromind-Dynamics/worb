@@ -32,6 +32,7 @@ func mustJSON(t *testing.T, v map[string]any) json.RawMessage {
 }
 
 func TestRunChartHistoryStartsAtLoggedStep(t *testing.T) {
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "true")
 	auth.SetLookup(stepChartLookup{})
 	dir := t.TempDir()
 	db, err := store.New(dir, "sqlite")

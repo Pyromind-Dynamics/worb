@@ -150,6 +150,21 @@ func Middleware(next http.Handler) http.Handler {
 	})
 }
 
+// RequestScoped reports whether entity isolation must be applied to this
+// request. Verified identities are always scoped, even when the portal secret
+// is absent; legacy anonymous mode is only unscoped when explicitly enabled.
+func RequestScoped(ctx context.Context) bool {
+	if Enforced() {
+		return true
+	}
+	switch SourceFromContext(ctx) {
+	case SourceCookie, SourceBearer:
+		return true
+	default:
+		return false
+	}
+}
+
 // RequirePortalSession gates Console read paths. In enforced mode only a
 // verified portal auth_token cookie is accepted; a Bearer key cannot read
 // another user's projects through these routes.
@@ -159,16 +174,24 @@ func RequirePortalSession(next http.Handler) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		// Bearer-only deployments can verify API keys, but they cannot verify
+		// the portal cookie. Do not silently downgrade Console reads to an
+		// anonymous/local identity.
+		if !Enforced() && HasLookup() && !AllowLegacyAuth() {
+			http.Error(w, "portal authentication is not configured", http.StatusServiceUnavailable)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }
 
 // RequireIdentity gates training/write paths. It accepts a gRPC-validated
-// Bearer key or a portal cookie, and rejects unauthenticated legacy requests
-// when portal JWT enforcement is active.
+// Bearer key or a portal cookie. When any identity verifier is configured,
+// anonymous legacy requests are rejected unless legacy mode was explicitly
+// enabled.
 func RequireIdentity(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if Enforced() {
+		if Enforced() || (HasLookup() && !AllowLegacyAuth()) {
 			switch SourceFromContext(r.Context()) {
 			case SourceBearer, SourceCookie:
 			default:

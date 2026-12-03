@@ -91,6 +91,8 @@ type UpsertRunParams struct {
 	GroupName   string
 	JobType     string
 	SweepName   string
+	// EnforceEntity 要求按客户端 id 更新已有 run 时校验 entity 归属。
+	EnforceEntity bool
 }
 
 func (db *DB) UpsertRun(p UpsertRunParams) (*Run, error) {
@@ -142,6 +144,17 @@ func (db *DB) UpsertRun(p UpsertRunParams) (*Run, error) {
 			return nil, fmt.Errorf("insert run: %w", err)
 		}
 	} else if err == nil {
+		// 客户端带 id 命中已有 run 时，必须属于当前 entity，避免跨租户改写。
+		if p.EnforceEntity {
+			existingRun, runErr := db.GetRun(p.ID)
+			if runErr != nil {
+				return nil, fmt.Errorf("load run: %w", runErr)
+			}
+			project, projErr := db.GetProject(existingRun.ProjectID)
+			if projErr != nil || project.Entity != p.Entity {
+				return nil, fmt.Errorf("run not found")
+			}
+		}
 		// Agent: SET 子句按本次有值的字段拼装，列名来自白名单。
 		extra := []string{}
 		if p.State != "" {
