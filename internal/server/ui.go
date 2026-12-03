@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/sarna/worb/internal/auth"
 	"github.com/sarna/worb/internal/store"
 	"github.com/sarna/worb/ui"
 )
@@ -19,7 +20,12 @@ func init() {
 }
 
 func (s *Server) uiIndex(w http.ResponseWriter, r *http.Request) {
-	projects, _ := s.store.ListAllProjects()
+	var projects []*store.Project
+	if auth.Enforced() {
+		projects, _ = s.store.ListProjects(auth.EntityFromContext(r.Context()))
+	} else {
+		projects, _ = s.store.ListAllProjects()
+	}
 	data := map[string]any{
 		"Projects": projects,
 		"Host":     s.config.Host,
@@ -34,7 +40,7 @@ func (s *Server) uiIndex(w http.ResponseWriter, r *http.Request) {
 func (s *Server) uiProject(w http.ResponseWriter, r *http.Request) {
 	projectID := chi.URLParam(r, "projectID")
 	project, err := s.store.GetProject(projectID)
-	if err != nil {
+	if err != nil || (auth.Enforced() && project.Entity != auth.EntityFromContext(r.Context())) {
 		http.Redirect(w, r, "/?notfound="+r.URL.Path, http.StatusTemporaryRedirect)
 		return
 	}
@@ -99,6 +105,10 @@ func (s *Server) uiRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	project, _ := s.store.GetProject(run.ProjectID)
+	if auth.Enforced() && (project == nil || project.Entity != auth.EntityFromContext(r.Context())) {
+		http.Redirect(w, r, "/?notfound="+r.URL.Path, http.StatusTemporaryRedirect)
+		return
+	}
 	lineage := s.buildForkLineage(run)
 
 	configJSON := template.JS("{}")

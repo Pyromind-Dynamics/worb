@@ -68,6 +68,22 @@ make install
 
 This installs the binary to `/usr/local/bin`, sets up a systemd unit, and starts the service. Logs are available via `journalctl -u worb -f`.
 
+A local single-user install has no portal JWT secret, so enable the explicit
+legacy switch:
+
+```bash
+sudo mkdir -p /etc/systemd/system/worb.service.d
+sudo tee /etc/systemd/system/worb.service.d/override.conf >/dev/null <<'EOF'
+[Service]
+Environment=WORB_ALLOW_LEGACY_AUTH=true
+EOF
+sudo systemctl daemon-reload
+sudo systemctl restart worb
+```
+
+For production, do not enable that switch: configure `PORTAL_JWT_SECRET` or
+`PORTAL_JWT_SECRET_FILE` instead.
+
 To customize flags (host, port, data dir), edit `/etc/systemd/system/worb.service` and restart:
 
 ```bash
@@ -77,9 +93,15 @@ sudo systemctl restart worb
 
 ## Docker
 
+Local single-user:
+
 ```bash
-docker run -v ~/.worb:/data -p 8080:8080 ghcr.io/psarna/worb --data /data
+docker run -v ~/.worb:/data -p 8080:8080 \
+  -e WORB_ALLOW_LEGACY_AUTH=true \
+  ghcr.io/psarna/worb --data /data
 ```
+
+Production must provide the portal JWT secret instead; see “Portal JWT auth”.
 
 ## Build
 
@@ -96,6 +118,34 @@ make
 | `--port` | `8080` | Port to listen on |
 | `--data` | `~/.worb` | Data directory for the database file and uploaded files |
 | `--db-engine` | `sqlite` | Database engine: `sqlite`, `turso`, or `duckdb` |
+
+## Portal JWT auth
+
+The Portal Console proxy forwards the portal `auth_token` cookie to worb.
+When `PORTAL_JWT_SECRET` (or `PORTAL_JWT_SECRET_FILE`) is set, worb verifies
+the HS256 JWT, extracts `uid`, and scopes project/run queries to that entity.
+
+| Environment Variable | Required | Description |
+|----------------------|----------|-------------|
+| `PORTAL_JWT_SECRET` | No | Portal `web_secret_key`; enables enforcement |
+| `PORTAL_JWT_SECRET_FILE` | No | File containing the same secret (Kubernetes secret mount) |
+| `PORTAL_JWT_ISSUER` | No | Optional expected `iss` claim |
+| `PORTAL_JWT_AUDIENCE` | No | Optional expected `aud` claim |
+| `WORB_ALLOW_LEGACY_AUTH` | No | `true` permits running with neither portal JWT nor gRPC lookup (local only) |
+
+Without `PORTAL_JWT_SECRET` / `PORTAL_JWT_SECRET_FILE`, worb still starts when
+`USER_GRPC_ADDR` is configured (Bearer keys are validated by the user service).
+If neither is configured, startup fails unless `WORB_ALLOW_LEGACY_AUTH=true` is
+set for local single-user development.
+
+In enforced mode:
+
+- Console read paths (`/api/projects*`, `/api/runs*`, `/`, `/projects/*`,
+  `/runs/*`) require a verified portal `auth_token` cookie. A Bearer key is
+  rejected, so it cannot read projects.
+- Training write paths (`/graphql`, `/files/*`, `/api/v1/*`) keep the previous
+  Bearer behavior; Bearer keys are validated through the existing gRPC user
+  lookup (`USER_GRPC_ADDR`). No extra configuration is required.
 
 ## Turso
 

@@ -102,63 +102,76 @@ func (s *Server) setupRoutes() {
 		return gqlErr
 	})
 
-	// Agent: 启动探针访问这个地址。进程还没通过启动连通检查时不会监听，所以这里不会被打到。
+	// Agent: 启动探针与静态资源保持公开。
 	r.Get("/health", s.handleHealth)
-	r.Handle("/graphql", graphql.BaseURLMiddleware(gqlSrv))
-	r.Handle("/playground", playground.Handler("worb", "/graphql"))
+	r.Handle("/static/*", http.FileServer(http.FS(ui.Static)))
 
-	fsHandler := &filestream.Handler{Store: s.store}
-	r.Post("/files/{entity}/{project}/{run}/file_stream", fsHandler.ServeHTTP)
+	// Training / wandb path: keeps the existing Bearer (gRPC) behavior.
+	// These routes do not require a portal login cookie.
+	r.Group(func(r chi.Router) {
+		r.Use(auth.RequireIdentity)
 
-	r.Put("/files/upload/{token}", s.handleFileUpload)
-	r.Get("/files/upload/{token}", s.handleFileDownload)
+		r.Handle("/graphql", graphql.BaseURLMiddleware(gqlSrv))
+		r.Handle("/playground", playground.Handler("worb", "/graphql"))
 
-	r.Get("/api/v1/viewer", func(w http.ResponseWriter, r *http.Request) {
-		// Agent: 回给客户端的 entity 是 user_id。
-		entity := auth.EntityFromContext(r.Context())
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"entity": entity,
-			"flags":  "{}",
-			"teams":  []any{},
+		fsHandler := &filestream.Handler{Store: s.store}
+		r.Post("/files/{entity}/{project}/{run}/file_stream", fsHandler.ServeHTTP)
+
+		r.Put("/files/upload/{token}", s.handleFileUpload)
+		r.Get("/files/upload/{token}", s.handleFileDownload)
+
+		r.Get("/api/v1/viewer", func(w http.ResponseWriter, r *http.Request) {
+			// Agent: 回给客户端的 entity 是 user_id。
+			entity := auth.EntityFromContext(r.Context())
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{
+				"entity": entity,
+				"flags":  "{}",
+				"teams":  []any{},
+			})
+		})
+
+		r.Get("/api/v1/reports", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode([]any{})
 		})
 	})
 
-	r.Get("/api/v1/reports", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode([]any{})
+	// Console read path: project/run queries and the HTML UI require a verified
+	// portal session. A Bearer key cannot read projects through these routes.
+	r.Group(func(r chi.Router) {
+		r.Use(auth.RequirePortalSession)
+
+		r.Route("/api", func(r chi.Router) {
+			r.Get("/projects", s.apiListProjects)
+			r.Get("/projects/{projectID}/runs", s.apiListRuns)
+			r.Get("/projects/{projectID}/history", s.apiGetProjectHistory)
+			r.Get("/perf", s.apiGetPerf)
+			r.Get("/perf/storage", s.apiGetPerfStorage)
+			r.Get("/perf/storage/fresh", s.apiGetPerfStorageFresh)
+			r.Get("/runs/{runID}", s.apiGetRun)
+			r.Get("/runs/{runID}/history", s.apiGetHistory)
+			r.Get("/runs/{runID}/history/keys", s.apiGetHistoryKeys)
+			r.Get("/runs/{runID}/histograms", s.apiGetHistograms)
+			r.Get("/runs/{runID}/logs", s.apiGetLogs)
+			r.Get("/runs/{runID}/files", s.apiGetFiles)
+			r.Post("/runs/{runID}/fork", s.apiForkRun)
+			r.Delete("/runs/{runID}", s.apiDeleteRun)
+			r.Delete("/projects/{projectID}", s.apiDeleteProject)
+			r.Post("/query", s.apiQuery)
+			r.Get("/admin/wal-stats", s.apiWalStats)
+		})
+
+		r.Get("/", s.uiIndex)
+		r.Get("/projects", http.RedirectHandler("/", http.StatusTemporaryRedirect).ServeHTTP)
+		r.Get("/projects/", http.RedirectHandler("/", http.StatusTemporaryRedirect).ServeHTTP)
+		r.Get("/projects/{projectID}", s.uiProject)
+		r.Get("/runs/{runID}", s.uiRun)
+		r.Get("/perf.html", s.uiPerf)
+
+		r.Get("/{entity}/{project}", s.wandbProjectRedirect)
+		r.Get("/{entity}/{project}/runs/{runName}", s.wandbRunRedirect)
 	})
-
-	r.Route("/api", func(r chi.Router) {
-		r.Get("/projects", s.apiListProjects)
-		r.Get("/projects/{projectID}/runs", s.apiListRuns)
-		r.Get("/projects/{projectID}/history", s.apiGetProjectHistory)
-		r.Get("/perf", s.apiGetPerf)
-		r.Get("/perf/storage", s.apiGetPerfStorage)
-		r.Get("/perf/storage/fresh", s.apiGetPerfStorageFresh)
-		r.Get("/runs/{runID}", s.apiGetRun)
-		r.Get("/runs/{runID}/history", s.apiGetHistory)
-		r.Get("/runs/{runID}/history/keys", s.apiGetHistoryKeys)
-		r.Get("/runs/{runID}/histograms", s.apiGetHistograms)
-		r.Get("/runs/{runID}/logs", s.apiGetLogs)
-		r.Get("/runs/{runID}/files", s.apiGetFiles)
-		r.Post("/runs/{runID}/fork", s.apiForkRun)
-		r.Delete("/runs/{runID}", s.apiDeleteRun)
-		r.Delete("/projects/{projectID}", s.apiDeleteProject)
-		r.Post("/query", s.apiQuery)
-		r.Get("/admin/wal-stats", s.apiWalStats)
-	})
-
-	r.Handle("/static/*", http.FileServer(http.FS(ui.Static)))
-	r.Get("/", s.uiIndex)
-	r.Get("/projects", http.RedirectHandler("/", http.StatusTemporaryRedirect).ServeHTTP)
-	r.Get("/projects/", http.RedirectHandler("/", http.StatusTemporaryRedirect).ServeHTTP)
-	r.Get("/projects/{projectID}", s.uiProject)
-	r.Get("/runs/{runID}", s.uiRun)
-	r.Get("/perf.html", s.uiPerf)
-
-	r.Get("/{entity}/{project}", s.wandbProjectRedirect)
-	r.Get("/{entity}/{project}/runs/{runName}", s.wandbRunRedirect)
 
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/?notfound="+r.URL.Path, http.StatusTemporaryRedirect)
@@ -168,8 +181,24 @@ func (s *Server) setupRoutes() {
 }
 
 func (s *Server) Run() error {
+	if err := auth.Init(); err != nil {
+		return logStartup("portal jwt", err)
+	}
+	if !auth.Enforced() && !auth.AllowLegacyAuth() && !auth.HasLookup() {
+		return logStartup("auth", fmt.Errorf(
+			"PORTAL_JWT_SECRET/PORTAL_JWT_SECRET_FILE and USER_GRPC_ADDR are not configured; set WORB_ALLOW_LEGACY_AUTH=true only for local single-user mode"))
+	}
 	addr := fmt.Sprintf("%s:%d", s.config.Host, s.config.Port)
 	log.Printf("worb listening on http://%s (db: %s)", addr, s.config.DBEngine)
+	if auth.Enforced() {
+		log.Printf("portal JWT authentication enabled")
+	}
+	if auth.HasLookup() {
+		log.Printf("wandb key lookup enabled")
+	}
+	if !auth.Enforced() && !auth.HasLookup() {
+		log.Printf("WARNING: running in legacy no-auth mode (WORB_ALLOW_LEGACY_AUTH=true)")
+	}
 	// Agent: 端口被占用或地址无效时，先记下原因再把错误交回进程退出。
 	if err := http.ListenAndServe(addr, s.router); err != nil {
 		return logStartup("listen", err)
@@ -198,6 +227,103 @@ func corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) authorizeProject(r *http.Request, projectID string) (*store.Project, bool) {
+	project, err := s.store.GetProject(projectID)
+	if err != nil {
+		return nil, false
+	}
+	if auth.Enforced() && project.Entity != auth.EntityFromContext(r.Context()) {
+		return nil, false
+	}
+	return project, true
+}
+
+func (s *Server) authorizeRun(r *http.Request, runID string) (*store.Run, bool) {
+	run, err := s.store.GetRun(runID)
+	if err != nil {
+		return nil, false
+	}
+	project, err := s.store.GetProject(run.ProjectID)
+	if err != nil {
+		return nil, false
+	}
+	if auth.Enforced() && project.Entity != auth.EntityFromContext(r.Context()) {
+		return nil, false
+	}
+	return run, true
+}
+
+func stripLeadingSQLComments(query string) string {
+	s := strings.TrimSpace(query)
+	for {
+		switch {
+		case strings.HasPrefix(s, "--"):
+			idx := strings.IndexByte(s, '\n')
+			if idx < 0 {
+				return ""
+			}
+			s = strings.TrimSpace(s[idx+1:])
+		case strings.HasPrefix(s, "/*"):
+			idx := strings.Index(s, "*/")
+			if idx < 0 {
+				return ""
+			}
+			s = strings.TrimSpace(s[idx+2:])
+		default:
+			return s
+		}
+	}
+}
+
+func isReadOnlyQuery(query string) bool {
+	s := stripLeadingSQLComments(query)
+	if s == "" {
+		return false
+	}
+	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), ";"))
+	if strings.Contains(trimmed, ";") {
+		return false
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return false
+	}
+	switch strings.ToUpper(fields[0]) {
+	case "SELECT", "EXPLAIN":
+		return true
+	case "WITH":
+		upper := " " + strings.ToUpper(trimmed) + " "
+		for _, keyword := range []string{
+			" INSERT ", " UPDATE ", " DELETE ", " REPLACE ",
+			" DROP ", " ALTER ", " ATTACH ", " DETACH ", " PRAGMA ",
+		} {
+			if strings.Contains(upper, keyword) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func isSafeFileToken(token string) bool {
+	if token == "" || len(token) > 128 {
+		return false
+	}
+	for _, r := range token {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '-' || r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // apiListProjects 只返回当前 user_id 下的项目。
 // apiListProjects returns projects owned by the current user_id.
 func (s *Server) apiListProjects(w http.ResponseWriter, r *http.Request) {
@@ -213,6 +339,10 @@ func (s *Server) apiListProjects(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiListRuns(w http.ResponseWriter, r *http.Request) {
 	projectID := chi.URLParam(r, "projectID")
+	if _, ok := s.authorizeProject(r, projectID); !ok {
+		http.Error(w, "project not found", http.StatusNotFound)
+		return
+	}
 	var (
 		runs []*store.Run
 		err  error
@@ -232,9 +362,9 @@ func (s *Server) apiListRuns(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiGetRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
-	run, err := s.store.GetRun(runID)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+	run, ok := s.authorizeRun(r, runID)
+	if !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -258,6 +388,10 @@ func (s *Server) apiGetPerfStorageFresh(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) apiDeleteRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
 	// Agent: 软删文件和入队在 DeleteRun 内完成，HTTP 层不再做第二次。
 	if err := s.store.DeleteRun(runID); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -269,6 +403,10 @@ func (s *Server) apiDeleteRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiDeleteProject(w http.ResponseWriter, r *http.Request) {
 	projectID := chi.URLParam(r, "projectID")
+	if _, ok := s.authorizeProject(r, projectID); !ok {
+		http.Error(w, "project not found", http.StatusNotFound)
+		return
+	}
 	// Agent: 软删文件和入队在 DeleteProject 内完成，HTTP 层不再做第二次。
 	if err := s.store.DeleteProject(projectID); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -280,6 +418,10 @@ func (s *Server) apiDeleteProject(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiForkRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
 
 	var req struct {
 		ForkStep    int    `json:"fork_step"`
@@ -313,6 +455,10 @@ func (s *Server) apiForkRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiGetHistoryKeys(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
 	keys, err := s.store.GetHistoryKeys(runID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -324,6 +470,10 @@ func (s *Server) apiGetHistoryKeys(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiGetHistory(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
 	maxPoints, _ := strconv.Atoi(r.URL.Query().Get("maxPoints"))
 	var filterKeys []string
 	if keysParam := r.URL.Query().Get("keys"); keysParam != "" {
@@ -371,6 +521,10 @@ func (s *Server) apiGetHistory(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiGetProjectHistory(w http.ResponseWriter, r *http.Request) {
 	projectID := chi.URLParam(r, "projectID")
+	if _, ok := s.authorizeProject(r, projectID); !ok {
+		http.Error(w, "project not found", http.StatusNotFound)
+		return
+	}
 	maxPoints, _ := strconv.Atoi(r.URL.Query().Get("maxPoints"))
 
 	w.Header().Set("Content-Type", "application/x-ndjson")
@@ -403,6 +557,10 @@ func (s *Server) apiGetProjectHistory(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiGetHistograms(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -442,6 +600,10 @@ func (s *Server) apiQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.SQL == "" {
 		http.Error(w, "sql is required", http.StatusBadRequest)
+		return
+	}
+	if !isReadOnlyQuery(req.SQL) {
+		http.Error(w, "only read-only queries are allowed", http.StatusBadRequest)
 		return
 	}
 
@@ -496,10 +658,21 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleFileUpload(w http.ResponseWriter, r *http.Request) {
 	token := chi.URLParam(r, "token")
+	if !isSafeFileToken(token) {
+		http.Error(w, "invalid file token", http.StatusBadRequest)
+		return
+	}
 	// Agent: 无 run-/art- 前缀不落盘，避免写进无法选表的路径。
 	if store.FileKindOf(token) == store.FileKindUnknown {
 		http.Error(w, "invalid file id", http.StatusBadRequest)
 		return
+	}
+	if auth.Enforced() {
+		stored, err := s.store.GetStoredFile(token)
+		if err != nil || stored.Entity != auth.EntityFromContext(r.Context()) {
+			http.Error(w, "file not found", http.StatusNotFound)
+			return
+		}
 	}
 	n, err := filecloud.SaveLocal(s.files.Dir, token, r.Body, s.alerts)
 	if err != nil {
@@ -524,8 +697,16 @@ func (s *Server) handleFileUpload(w http.ResponseWriter, r *http.Request) {
 // handleFileDownload returns 404 for a soft-deleted row, the local file when it exists, or a 302 when only the cloud object remains.
 func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 	token := chi.URLParam(r, "token")
+	if !isSafeFileToken(token) {
+		http.NotFound(w, r)
+		return
+	}
 	file, err := s.store.GetStoredFile(token)
 	if err != nil || file.DeletedAt != "" {
+		http.NotFound(w, r)
+		return
+	}
+	if auth.Enforced() && file.Entity != auth.EntityFromContext(r.Context()) {
 		http.NotFound(w, r)
 		return
 	}
@@ -547,6 +728,10 @@ func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiGetFiles(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
 	files, err := s.store.ListFiles(runID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -573,6 +758,10 @@ func (s *Server) apiWalStats(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiGetLogs(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
 	logs, err := s.store.GetConsoleLogs(runID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

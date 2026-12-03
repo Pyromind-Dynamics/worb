@@ -702,6 +702,18 @@ func (db *DB) ListFiles(runID string) ([]*File, error) {
 	return files, nil
 }
 
+func (db *DB) GetFile(id string) (*File, error) {
+	f := &File{}
+	var ca flexTime
+	err := db.QueryRow("SELECT id, run_id, name, COALESCE(url, ''), COALESCE(size, 0), created_at FROM files WHERE id = ?", id).
+		Scan(&f.ID, &f.RunID, &f.Name, &f.URL, &f.Size, &ca)
+	if err != nil {
+		return nil, err
+	}
+	f.CreatedAt = ca.Time
+	return f, nil
+}
+
 func (db *DB) GetProjectByName(entity, name string) (*Project, error) {
 	p := &Project{}
 	var ca flexTime

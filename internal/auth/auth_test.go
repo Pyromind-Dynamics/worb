@@ -518,3 +518,61 @@ func TestLookupCache(t *testing.T) {
 		t.Fatal("401 was cached")
 	}
 }
+
+func TestAllowLegacyAuth(t *testing.T) {
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "true")
+	if !AllowLegacyAuth() {
+		t.Fatal("expected legacy auth to be allowed")
+	}
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "")
+	if AllowLegacyAuth() {
+		t.Fatal("expected legacy auth to be disabled by default")
+	}
+}
+
+func TestMiddlewareCookiePreferredOverBearer(t *testing.T) {
+	t.Setenv("PORTAL_JWT_SECRET", "portal-secret")
+	t.Setenv("PORTAL_JWT_SECRET_FILE", "")
+	resetForTest()
+
+	fake := &fakeLookup{userID: "99"}
+	useLookup(t, fake)
+	token := signPortalToken(t, "portal-secret", map[string]any{
+		"uid": 42,
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	var entity, source string
+	handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entity = EntityFromContext(r.Context())
+		source = SourceFromContext(r.Context())
+	}))
+	req := httptest.NewRequest("GET", "/api/projects", nil)
+	req.Header.Set("Authorization", "Bearer key")
+	req.AddCookie(&http.Cookie{Name: PortalCookieName, Value: token})
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+	if entity != "42" || source != SourceCookie {
+		t.Fatalf("entity=%q source=%q", entity, source)
+	}
+	if fake.calls != 0 {
+		t.Fatalf("cookie request called lookup %d times", fake.calls)
+	}
+}
+
+func TestRequirePortalSessionRejectsBearer(t *testing.T) {
+	t.Setenv("PORTAL_JWT_SECRET", "portal-secret")
+	t.Setenv("PORTAL_JWT_SECRET_FILE", "")
+	resetForTest()
+	useLookup(t, &fakeLookup{userID: "99"})
+
+	called := false
+	handler := RequirePortalSession(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		called = true
+	}))
+	req := httptest.NewRequest("GET", "/api/projects", nil)
+	req.Header.Set("Authorization", "Bearer key")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if called || rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bearer read status=%d called=%v", rec.Code, called)
+	}
+}
