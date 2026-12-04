@@ -138,19 +138,15 @@ func (s *Server) setupRoutes() {
 		})
 	})
 
-	// Console read path: project/run queries and the HTML UI require a verified
-	// portal session. A Bearer key cannot read projects through these routes.
-	r.Group(func(r chi.Router) {
-		r.Use(auth.RequirePortalSession)
-
-		r.Route("/api", func(r chi.Router) {
+	// Console read path. Project/run routes accept a verified portal cookie or
+	// a gRPC-validated Bearer key; every handler scopes by the resolved entity.
+	r.Route("/api", func(r chi.Router) {
+		r.Group(func(r chi.Router) {
+			r.Use(auth.RequireScopedIdentity)
 			r.Get("/projects", s.apiListProjects)
 			r.Get("/projects/{projectID}", s.apiGetProject)
 			r.Get("/projects/{projectID}/runs", s.apiListRuns)
 			r.Get("/projects/{projectID}/history", s.apiGetProjectHistory)
-			r.Get("/perf", s.apiGetPerf)
-			r.Get("/perf/storage", s.apiGetPerfStorage)
-			r.Get("/perf/storage/fresh", s.apiGetPerfStorageFresh)
 			r.Get("/runs/{runID}", s.apiGetRun)
 			r.Get("/runs/{runID}/history", s.apiGetHistory)
 			r.Get("/runs/{runID}/history/keys", s.apiGetHistoryKeys)
@@ -160,10 +156,23 @@ func (s *Server) setupRoutes() {
 			r.Post("/runs/{runID}/fork", s.apiForkRun)
 			r.Delete("/runs/{runID}", s.apiDeleteRun)
 			r.Delete("/projects/{projectID}", s.apiDeleteProject)
+		})
+
+		// Global/admin routes are not entity-scoped and stay cookie-only so a
+		// user API key cannot read every tenant's storage or run SQL.
+		r.Group(func(r chi.Router) {
+			r.Use(auth.RequirePortalSession)
+			r.Get("/perf", s.apiGetPerf)
+			r.Get("/perf/storage", s.apiGetPerfStorage)
+			r.Get("/perf/storage/fresh", s.apiGetPerfStorageFresh)
 			r.Post("/query", s.apiQuery)
 			r.Get("/admin/wal-stats", s.apiWalStats)
 		})
+	})
 
+	// HTML UI stays cookie-only.
+	r.Group(func(r chi.Router) {
+		r.Use(auth.RequirePortalSession)
 		r.Get("/", s.uiIndex)
 		r.Get("/projects", http.RedirectHandler("/", http.StatusTemporaryRedirect).ServeHTTP)
 		r.Get("/projects/", http.RedirectHandler("/", http.StatusTemporaryRedirect).ServeHTTP)
@@ -204,7 +213,7 @@ func (s *Server) Run() error {
 		log.Printf("wandb key lookup enabled")
 	}
 	if !auth.Enforced() && auth.HasLookup() {
-		log.Printf("WARNING: /etc/secrets/web_secret_key is not configured; portal cookie authentication is disabled and Console read paths will return 503")
+		log.Printf("WARNING: /etc/secrets/web_secret_key is not configured; portal cookie authentication is disabled, Console reads depend on the forwarded worb_sk")
 	}
 	if !auth.Enforced() && !auth.HasLookup() {
 		log.Printf("WARNING: running in legacy no-auth mode (WORB_ALLOW_LEGACY_AUTH=true)")

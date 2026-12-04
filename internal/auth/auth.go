@@ -165,9 +165,8 @@ func RequestScoped(ctx context.Context) bool {
 	}
 }
 
-// RequirePortalSession gates Console read paths. In enforced mode only a
-// verified portal auth_token cookie is accepted; a Bearer key cannot read
-// another user's projects through these routes.
+// RequirePortalSession gates cookie-only Console paths (HTML UI and the global
+// perf/admin routes). It never accepts a Bearer key.
 func RequirePortalSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if Enforced() && SourceFromContext(r.Context()) != SourceCookie {
@@ -179,6 +178,29 @@ func RequirePortalSession(next http.Handler) http.Handler {
 		// anonymous/local identity.
 		if !Enforced() && HasLookup() && !AllowLegacyAuth() {
 			http.Error(w, "portal authentication is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RequireScopedIdentity gates entity-scoped Console routes (projects, runs and
+// their histories). It accepts a verified portal cookie or a gRPC-validated
+// Bearer key; every handler scopes its lookups to the identity Middleware
+// resolved, so a key cannot reach another entity's data.
+func RequireScopedIdentity(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch SourceFromContext(r.Context()) {
+		case SourceCookie, SourceBearer:
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !Enforced() && HasLookup() && !AllowLegacyAuth() {
+			http.Error(w, "portal authentication is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		if Enforced() || (HasLookup() && !AllowLegacyAuth()) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		next.ServeHTTP(w, r)
