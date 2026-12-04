@@ -67,6 +67,26 @@ func TestServeHTTPLogsParamsWhenBodyIsInvalid(t *testing.T) {
 	}
 }
 
+func TestServeHTTPDoesNotCreateProjectForUnknownRun(t *testing.T) {
+	db := openTestDB(t)
+	body := []byte(`{"files":{}}`)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/files/local/missing/run/file_stream", bytes.NewReader(body))
+	newTestRouter(db).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
+	}
+	projects, err := db.ListProjects("local")
+	if err != nil {
+		t.Fatalf("ListProjects: %v", err)
+	}
+	if len(projects) != 0 {
+		t.Fatalf("unknown run must not create a project: %+v", projects)
+	}
+}
+
 func openTestDB(t *testing.T) *store.DB {
 	t.Helper()
 	db, err := store.New(t.TempDir(), "sqlite")

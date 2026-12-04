@@ -423,6 +423,10 @@ func (s *Server) apiListRuns(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// 空列表固定返回 []，不要把 nil slice 编码成 JSON null。
+	if runs == nil {
+		runs = []*store.Run{}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	// The charts view is intentionally lightweight (no Config); Max Step needs
 	// Config to resolve custom axes, so it is only added for the full list.

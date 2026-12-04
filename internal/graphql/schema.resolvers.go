@@ -249,9 +249,9 @@ func (r *mutationResolver) CreateArtifact(ctx context.Context, input CreateArtif
 		projectName = *input.ProjectName
 	}
 	// Agent: 忽略 input.EntityName，归属取本次请求的 user_id。
-	proj, err := r.Store.EnsureProject(auth.EntityFromContext(ctx), projectName)
+	proj, err := r.Store.GetProjectByName(auth.EntityFromContext(ctx), projectName)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("find project: %w", err)
 	}
 
 	run, err := r.Store.GetRunByName(proj.ID, input.RunName)
@@ -402,9 +402,9 @@ func (r *mutationResolver) CreateRunFiles(ctx context.Context, input CreateRunFi
 		projectName = *input.ProjectName
 	}
 	// Agent: 忽略 input.EntityName，归属取本次请求的 user_id。
-	proj, err := r.Store.EnsureProject(auth.EntityFromContext(ctx), projectName)
+	proj, err := r.Store.GetProjectByName(auth.EntityFromContext(ctx), projectName)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("find project: %w", err)
 	}
 
 	run, err := r.Store.GetRunByName(proj.ID, input.RunName)
@@ -578,7 +578,11 @@ func (r *queryResolver) Project(ctx context.Context, name *string, entityName *s
 	// Agent: 按本次请求的 user_id 归属项目。
 	entity := auth.EntityFromContext(ctx)
 
-	proj, err := r.Store.EnsureProject(entity, projectName)
+	proj, err := r.Store.GetProjectByName(entity, projectName)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 查询不创建项目；项目由 upsertBucket 负责创建，避免留下空壳。
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -606,7 +610,11 @@ func (r *queryResolver) Model(ctx context.Context, name *string, entityName *str
 	// Agent: 按本次请求的 user_id 归属项目。
 	entity := auth.EntityFromContext(ctx)
 
-	proj, err := r.Store.EnsureProject(entity, projectName)
+	proj, err := r.Store.GetProjectByName(entity, projectName)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 查询不创建项目；项目由 upsertBucket 负责创建，避免留下空壳。
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -69,6 +69,11 @@ func (db *DB) EnsureProject(entity, name string) (*Project, error) {
 	}
 	_, err = db.Exec(db.SQL(SQLInsertProject), p.ID, p.Entity, p.Name)
 	if err != nil {
+		// 并发初始化同一个 (entity, name) 时，后插入的一方会撞唯一键。
+		// 回读已提交的项目，避免把正常的并发请求当成错误。
+		if existing, getErr := db.GetProjectByName(entity, name); getErr == nil {
+			return existing, nil
+		}
 		return nil, fmt.Errorf("insert project: %w", err)
 	}
 	return &p, nil
@@ -121,6 +126,17 @@ func (db *DB) UpsertRun(p UpsertRunParams) (*Run, error) {
 		}
 	}
 	if err == sql.ErrNoRows {
+		// 客户端复用了已软删的 run id 时，主键仍被占用。先给出明确错误，
+		// 避免先创建项目、再因主键冲突插入失败而留下空项目。
+		if clientSentID {
+			var occupied int
+			if countErr := db.QueryRow(db.SQL(SQLCountRunByIDIncludingDeleted), p.ID).Scan(&occupied); countErr != nil {
+				return nil, fmt.Errorf("check run id: %w", countErr)
+			}
+			if occupied > 0 {
+				return nil, fmt.Errorf("run id %s belongs to a deleted run; use a new run id", p.ID)
+			}
+		}
 		proj, projErr := db.EnsureProject(p.Entity, p.Project)
 		if projErr != nil {
 			return nil, fmt.Errorf("ensure project: %w", projErr)
