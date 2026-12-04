@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,15 +9,6 @@ import (
 	"github.com/sarna/worb/internal/auth"
 	"github.com/sarna/worb/internal/store"
 )
-
-type projectGetLookup struct{ uid string }
-
-func (l projectGetLookup) Lookup(ctx context.Context, token string) (string, int) {
-	if token == "valid" {
-		return l.uid, 0
-	}
-	return "", http.StatusUnauthorized
-}
 
 func newProjectGetServer(t *testing.T) (*Server, *store.DB) {
 	t.Helper()
@@ -70,33 +60,5 @@ func TestGetProjectMissingReturnsNotFound(t *testing.T) {
 
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
-	}
-}
-
-func TestGetProjectIsScopedToBearerEntity(t *testing.T) {
-	s, db := newProjectGetServer(t)
-	foreign, err := db.EnsureProject("1000000001", "demo")
-	if err != nil {
-		t.Fatalf("EnsureProject: %v", err)
-	}
-	own, err := db.EnsureProject("1000000002", "demo")
-	if err != nil {
-		t.Fatalf("EnsureProject: %v", err)
-	}
-	auth.SetLookup(projectGetLookup{uid: "1000000002"})
-
-	get := func(id string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodGet, "/api/projects/"+id, nil)
-		req.Header.Set("Authorization", "Bearer valid")
-		rec := httptest.NewRecorder()
-		s.router.ServeHTTP(rec, req)
-		return rec
-	}
-
-	if rec := get(foreign.ID); rec.Code != http.StatusNotFound {
-		t.Fatalf("foreign project status %d body %s", rec.Code, rec.Body.String())
-	}
-	if rec := get(own.ID); rec.Code != http.StatusOK {
-		t.Fatalf("own project status %d body %s", rec.Code, rec.Body.String())
 	}
 }

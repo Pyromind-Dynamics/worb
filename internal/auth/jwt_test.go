@@ -81,9 +81,10 @@ func TestVerifyPortalTokenRejects(t *testing.T) {
 }
 
 func TestPortalSecretFileParsing(t *testing.T) {
+	// 与 db_passwd 一致：只去掉末尾换行，保留其它字符（包括空格），不按逗号拆分。
 	usePortalSecret(t, " first, second \n")
 	secrets := portalJWTSecrets()
-	if len(secrets) != 1 || secrets[0] != "first, second" {
+	if len(secrets) != 1 || secrets[0] != " first, second " {
 		t.Fatalf("secrets=%q", secrets)
 	}
 	if !Enforced() {
@@ -92,6 +93,8 @@ func TestPortalSecretFileParsing(t *testing.T) {
 }
 
 func TestPortalSecretMissingFileIsOptional(t *testing.T) {
+	// 文件读取规则与 db_passwd 一致；但 web_secret_key 允许未挂载：
+	// lookup-only 部署仍需启动，控制台读接口由 RequirePortalSession 返回 503。
 	resetForTest()
 	t.Cleanup(resetForTest)
 	if err := InitDir(t.TempDir()); err != nil {
@@ -105,13 +108,18 @@ func TestPortalSecretMissingFileIsOptional(t *testing.T) {
 func TestPortalSecretIgnoresEnv(t *testing.T) {
 	t.Setenv("PORTAL_JWT_SECRET", "env-secret")
 	t.Setenv("PORTAL_JWT_SECRET_FILE", "/tmp/does-not-matter")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, portalSecretFile), []byte("file-secret\n"), 0600); err != nil {
+		t.Fatalf("write portal secret: %v", err)
+	}
 	resetForTest()
 	t.Cleanup(resetForTest)
-	if err := InitDir(t.TempDir()); err != nil {
-		t.Fatalf("missing secret file should not fail: %v", err)
+	if err := InitDir(dir); err != nil {
+		t.Fatalf("read file secret: %v", err)
 	}
-	if Enforced() {
-		t.Fatal("portal JWT must only come from web_secret_key")
+	secrets := portalJWTSecrets()
+	if len(secrets) != 1 || secrets[0] != "file-secret" {
+		t.Fatalf("secret = %v, want [file-secret]", secrets)
 	}
 }
 

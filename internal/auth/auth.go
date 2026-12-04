@@ -3,10 +3,12 @@ package auth
 import (
 	"context"
 	"encoding/base64"
+	"log"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"time"
 )
 
 type contextKey string
@@ -26,6 +28,25 @@ const (
 	bodyInvalidKey    = "invalid key"
 	bodyInternalError = "internal error"
 )
+
+var (
+	cookieWarnMu   sync.Mutex
+	cookieWarnLast time.Time
+)
+
+// warnCookieRejected 限流记录门户 cookie 被拒的原因，便于区分密钥不一致、
+// 过期、环境不匹配和 uid 缺失。日志不含 token。
+func warnCookieRejected(err error) {
+	now := time.Now()
+	cookieWarnMu.Lock()
+	if now.Sub(cookieWarnLast) < time.Minute {
+		cookieWarnMu.Unlock()
+		return
+	}
+	cookieWarnLast = now
+	cookieWarnMu.Unlock()
+	log.Printf("[auth] portal cookie rejected: %v", err)
+}
 
 // AllowLegacyAuth allows running without any auth configuration. It exists
 // only for local single-user development; production must leave it unset.
@@ -111,6 +132,8 @@ func Middleware(next http.Handler) http.Handler {
 			if uid, err := VerifyPortalToken(cookie.Value); err == nil {
 				entity = uid
 				source = SourceCookie
+			} else {
+				warnCookieRejected(err)
 			}
 		}
 
@@ -183,29 +206,6 @@ func RequirePortalSession(next http.Handler) http.Handler {
 		// anonymous/local identity.
 		if !Enforced() && HasLookup() && !AllowLegacyAuth() {
 			http.Error(w, "portal authentication is not configured", http.StatusServiceUnavailable)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-// RequireScopedIdentity gates entity-scoped Console routes (projects, runs and
-// their histories). It accepts a verified portal cookie or a gRPC-validated
-// Bearer key; every handler scopes its lookups to the identity Middleware
-// resolved, so a key cannot reach another entity's data.
-func RequireScopedIdentity(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch SourceFromContext(r.Context()) {
-		case SourceCookie, SourceBearer:
-			next.ServeHTTP(w, r)
-			return
-		}
-		if !Enforced() && HasLookup() && !AllowLegacyAuth() {
-			http.Error(w, "portal authentication is not configured", http.StatusServiceUnavailable)
-			return
-		}
-		if Enforced() || (HasLookup() && !AllowLegacyAuth()) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		next.ServeHTTP(w, r)

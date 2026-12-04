@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,22 +36,22 @@ var (
 	portalSecretsErr  error
 )
 
-// loadPortalJWTSecrets reads the portal web_secret_key from dir.
-// The file is mounted alongside db_passwd and must contain exactly the same
-// single value the portal uses to sign auth_token. Do not split on commas:
-// the portal signs with the whole stripped file content.
-// A missing file means portal JWT is not configured; an unreadable or empty
-// file is a startup error.
+// loadPortalJWTSecrets reads the portal web_secret_key with the same file
+// rules as db_passwd: /etc/secrets/<name>, os.ReadFile, strip only a trailing
+// CR/LF, and fail when the file is present but empty.
+// A missing file means portal JWT is not configured (declared optional by the
+// secrets manifest); lookup-only deployments keep starting and Console reads
+// fail closed with 503.
 func loadPortalJWTSecrets(dir string) ([]string, error) {
-	path := filepath.Join(dir, portalSecretFile)
-	data, err := os.ReadFile(path)
+	path := dir + "/" + portalSecretFile
+	b, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	value := strings.TrimSpace(string(data))
+	value := strings.TrimRight(string(b), "\r\n")
 	if value == "" {
 		return nil, fmt.Errorf("%s is empty", path)
 	}

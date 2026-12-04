@@ -608,43 +608,6 @@ func TestRequirePortalSessionRejectsBearer(t *testing.T) {
 	}
 }
 
-func TestRequireScopedIdentityAcceptsVerifiedBearer(t *testing.T) {
-	usePortalSecret(t, "portal-secret")
-	useLookup(t, &fakeLookup{userID: "99"})
-
-	called := false
-	entity := ""
-	handler := Middleware(RequireScopedIdentity(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		called = true
-		entity = EntityFromContext(r.Context())
-		w.WriteHeader(http.StatusNoContent)
-	})))
-	req := httptest.NewRequest("GET", "/api/projects", nil)
-	req.Header.Set("Authorization", "Bearer key")
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	if !called || rec.Code != http.StatusNoContent || entity != "99" {
-		t.Fatalf("bearer read status=%d called=%v entity=%q", rec.Code, called, entity)
-	}
-}
-
-func TestRequireScopedIdentityFailsClosedWithoutIdentity(t *testing.T) {
-	resetForTest()
-	t.Cleanup(resetForTest)
-	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "")
-	useLookup(t, &fakeLookup{userID: "99"})
-
-	called := false
-	handler := Middleware(RequireScopedIdentity(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		called = true
-	})))
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/projects", nil))
-	if called || rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("anonymous scoped read status=%d called=%v", rec.Code, called)
-	}
-}
-
 func TestRequireIdentityRejectsLegacyInEnforcedMode(t *testing.T) {
 	usePortalSecret(t, "portal-secret")
 	useLookup(t, &fakeLookup{userID: "99"})
