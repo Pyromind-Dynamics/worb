@@ -608,50 +608,6 @@ func TestRequirePortalSessionRejectsBearer(t *testing.T) {
 	}
 }
 
-func TestRequireIdentityRejectsLegacyInEnforcedMode(t *testing.T) {
-	usePortalSecret(t, "portal-secret")
-	useLookup(t, &fakeLookup{userID: "99"})
-
-	called := false
-	handler := Middleware(RequireIdentity(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		called = true
-		w.WriteHeader(http.StatusNoContent)
-	})))
-
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/graphql", nil)
-	handler.ServeHTTP(rec, req)
-	if called || rec.Code != http.StatusUnauthorized {
-		t.Fatalf("anonymous write status=%d called=%v", rec.Code, called)
-	}
-
-	called = false
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest("POST", "/graphql", nil)
-	req.Header.Set("Authorization", "Bearer key")
-	handler.ServeHTTP(rec, req)
-	if !called || rec.Code != http.StatusNoContent {
-		t.Fatalf("bearer write status=%d called=%v", rec.Code, called)
-	}
-}
-
-func TestRequireIdentityRejectsAnonymousWhenLookupConfigured(t *testing.T) {
-	resetForTest()
-	t.Cleanup(resetForTest)
-	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "")
-	useLookup(t, &fakeLookup{userID: "99"})
-
-	called := false
-	handler := Middleware(RequireIdentity(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		called = true
-	})))
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/graphql", nil))
-	if called || rec.Code != http.StatusUnauthorized {
-		t.Fatalf("anonymous write status=%d called=%v", rec.Code, called)
-	}
-}
-
 func TestRequirePortalSessionFailsClosedWithoutSecret(t *testing.T) {
 	resetForTest()
 	t.Cleanup(resetForTest)

@@ -107,35 +107,34 @@ func (s *Server) setupRoutes() {
 	r.Get("/health", s.handleHealth)
 	r.Handle("/static/*", http.FileServer(http.FS(ui.Static)))
 
-	// Training / wandb path: keeps the existing Bearer (gRPC) behavior.
-	// These routes do not require a portal login cookie.
-	r.Group(func(r chi.Router) {
-		r.Use(auth.RequireIdentity)
+	// Training / wandb write path: same as master — these routes do not
+	// require a portal login session. A request without credentials is
+	// attributed to "local"; a present API key is still resolved to its
+	// user_id through gRPC. Only the Console read routes below enforce the
+	// portal login.
+	r.Handle("/graphql", graphql.BaseURLMiddleware(gqlSrv))
+	r.Handle("/playground", playground.Handler("worb", "/graphql"))
 
-		r.Handle("/graphql", graphql.BaseURLMiddleware(gqlSrv))
-		r.Handle("/playground", playground.Handler("worb", "/graphql"))
+	fsHandler := &filestream.Handler{Store: s.store}
+	r.Post("/files/{entity}/{project}/{run}/file_stream", fsHandler.ServeHTTP)
 
-		fsHandler := &filestream.Handler{Store: s.store}
-		r.Post("/files/{entity}/{project}/{run}/file_stream", fsHandler.ServeHTTP)
+	r.Put("/files/upload/{token}", s.handleFileUpload)
+	r.Get("/files/upload/{token}", s.handleFileDownload)
 
-		r.Put("/files/upload/{token}", s.handleFileUpload)
-		r.Get("/files/upload/{token}", s.handleFileDownload)
-
-		r.Get("/api/v1/viewer", func(w http.ResponseWriter, r *http.Request) {
-			// Agent: 回给客户端的 entity 是 user_id。
-			entity := auth.EntityFromContext(r.Context())
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{
-				"entity": entity,
-				"flags":  "{}",
-				"teams":  []any{},
-			})
+	r.Get("/api/v1/viewer", func(w http.ResponseWriter, r *http.Request) {
+		// Agent: 回给客户端的 entity 是 user_id。
+		entity := auth.EntityFromContext(r.Context())
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"entity": entity,
+			"flags":  "{}",
+			"teams":  []any{},
 		})
+	})
 
-		r.Get("/api/v1/reports", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode([]any{})
-		})
+	r.Get("/api/v1/reports", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode([]any{})
 	})
 
 	// Console read path and HTML UI require a verified portal login session.

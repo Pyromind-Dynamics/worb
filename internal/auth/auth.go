@@ -212,24 +212,6 @@ func RequirePortalSession(next http.Handler) http.Handler {
 	})
 }
 
-// RequireIdentity gates training/write paths. It accepts a gRPC-validated
-// Bearer key or a portal cookie. When any identity verifier is configured,
-// anonymous legacy requests are rejected unless legacy mode was explicitly
-// enabled.
-func RequireIdentity(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if Enforced() || (HasLookup() && !AllowLegacyAuth()) {
-			switch SourceFromContext(r.Context()) {
-			case SourceBearer, SourceCookie:
-			default:
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
 func SourceFromContext(ctx context.Context) string {
 	if v, ok := ctx.Value(sourceKey).(string); ok {
 		return v
