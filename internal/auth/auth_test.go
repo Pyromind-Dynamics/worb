@@ -160,9 +160,10 @@ func TestMiddlewareStopsOnAuthFailure(t *testing.T) {
 	}
 }
 
-// TestMiddlewareWithoutLookup 确认有 key 但没有客户端时回 500，不把 key 写成 entity。
-// TestMiddlewareWithoutLookup checks that a key without a client returns 500 and is not stored as the entity.
+// TestMiddlewareWithoutLookup 确认非 legacy 模式下有 key 但没有客户端时回 500，不把 key 写成 entity。
+// TestMiddlewareWithoutLookup checks that a key without a client returns 500 outside legacy mode and is not stored as the entity.
 func TestMiddlewareWithoutLookup(t *testing.T) {
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "")
 	useLookup(t, nil)
 	called := false
 	handler := Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
@@ -174,6 +175,27 @@ func TestMiddlewareWithoutLookup(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if called || rec.Code != http.StatusInternalServerError || rec.Body.String() != "internal error" {
 		t.Fatalf("status %d body %q called %v", rec.Code, rec.Body.String(), called)
+	}
+}
+
+// TestMiddlewareLegacyModeIgnoresAuthorization 确认显式 legacy 模式下真实 wandb 客户端带的
+// Authorization 不会让请求 500，归属保持 local。
+func TestMiddlewareLegacyModeIgnoresAuthorization(t *testing.T) {
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "true")
+	useLookup(t, nil)
+	entity := ""
+	source := ""
+	handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entity = EntityFromContext(r.Context())
+		source = SourceFromContext(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/graphql", nil)
+	req.Header.Set("Authorization", "Basic YXBpOmtleQ==")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent || entity != "local" || source != SourceLegacy {
+		t.Fatalf("status=%d entity=%q source=%q", rec.Code, entity, source)
 	}
 }
 

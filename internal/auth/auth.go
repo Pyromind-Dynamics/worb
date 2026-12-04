@@ -122,24 +122,29 @@ func Middleware(next http.Handler) http.Handler {
 				// Agent: 解析出的 key 为空时同样不调用，归属保持 local。
 				if apiKey != "" {
 					lookup := activeLookup()
-					// Agent: 有 key 但没有客户端时不能退回 key 本身，按内部错误结束。
+					// 显式 legacy 模式没有校验器：忽略 Authorization，保持 local，
+					// 否则真实 wandb 客户端（会带 Basic/Bearer）全部 500。
+					// 非 legacy 时缺少校验器仍是配置错误，失败关闭。
 					if lookup == nil {
-						writeAuthFailure(w, http.StatusInternalServerError)
-						return
+						if !AllowLegacyAuth() {
+							writeAuthFailure(w, http.StatusInternalServerError)
+							return
+						}
+					} else {
+						// Agent: 一次请求只在这里换 user_id，后续 handler 只读 context。
+						userID, status := lookup.Lookup(r.Context(), apiKey)
+						if status != 0 {
+							writeAuthFailure(w, status)
+							return
+						}
+						// Agent: 成功结果必须是非空 user_id，空串不能写成 entity。
+						if userID == "" {
+							writeAuthFailure(w, http.StatusInternalServerError)
+							return
+						}
+						entity = userID
+						source = SourceBearer
 					}
-					// Agent: 一次请求只在这里换 user_id，后续 handler 只读 context。
-					userID, status := lookup.Lookup(r.Context(), apiKey)
-					if status != 0 {
-						writeAuthFailure(w, status)
-						return
-					}
-					// Agent: 成功结果必须是非空 user_id，空串不能写成 entity。
-					if userID == "" {
-						writeAuthFailure(w, http.StatusInternalServerError)
-						return
-					}
-					entity = userID
-					source = SourceBearer
 				}
 			}
 		}
