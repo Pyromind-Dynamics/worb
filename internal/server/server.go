@@ -145,6 +145,7 @@ func (s *Server) setupRoutes() {
 
 		r.Route("/api", func(r chi.Router) {
 			r.Get("/projects", s.apiListProjects)
+			r.Get("/projects/{projectID}", s.apiGetProject)
 			r.Get("/projects/{projectID}/runs", s.apiListRuns)
 			r.Get("/projects/{projectID}/history", s.apiGetProjectHistory)
 			r.Get("/perf", s.apiGetPerf)
@@ -401,6 +402,18 @@ func (s *Server) apiListProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(projects)
+}
+
+// apiGetProject 返回当前 user_id 下的单个项目。项目页按 ID 取项目，避免依赖
+// 列表接口的身份过滤结果；列表为空时仍然可以正确展示该项目的 runs。
+func (s *Server) apiGetProject(w http.ResponseWriter, r *http.Request) {
+	project, ok := s.authorizeProject(r, chi.URLParam(r, "projectID"))
+	if !ok {
+		http.Error(w, "project not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(project)
 }
 
 func (s *Server) apiListRuns(w http.ResponseWriter, r *http.Request) {
