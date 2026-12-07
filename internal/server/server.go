@@ -118,8 +118,16 @@ func (s *Server) setupRoutes() {
 	fsHandler := &filestream.Handler{Store: s.store}
 	r.Post("/files/{entity}/{project}/{run}/file_stream", fsHandler.ServeHTTP)
 
+	// PUT stays exactly like master: uploads are attributed only by the API
+	// key resolved in Middleware (wandb clients never send the portal cookie).
 	r.Put("/files/upload/{token}", s.handleFileUpload)
-	r.Get("/files/upload/{token}", s.handleFileDownload)
+	// Download may be reached from a logged-in browser through the portal
+	// proxy, which forwards only the cookie. Resolve it optionally to keep
+	// entity scoping; requests without a cookie keep master's token access.
+	r.Group(func(r chi.Router) {
+		r.Use(auth.OptionalPortalSession)
+		r.Get("/files/upload/{token}", s.handleFileDownload)
+	})
 
 	r.Get("/api/v1/viewer", func(w http.ResponseWriter, r *http.Request) {
 		// Agent: 回给客户端的 entity 是 user_id。

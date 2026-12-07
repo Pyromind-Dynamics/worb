@@ -111,13 +111,10 @@ func extractAPIKey(header string) string {
 	return header
 }
 
-// Middleware resolves the request identity as follows:
-//   - a valid portal auth_token cookie -> uid (SourceCookie)
-//   - otherwise a Bearer key -> gRPC user_id lookup (SourceBearer)
-//   - otherwise legacy local (SourceLegacy)
-//
-// The cookie is checked first so Console reads do not call gRPC and a stray
-// Authorization header cannot override a valid portal session.
+// Middleware resolves the request identity exactly like master: only the
+// Authorization header is used. No header (or an empty key) stays "local";
+// a present key is resolved through the gRPC lookup. Writes therefore never
+// depend on a portal login or cookie.
 func Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Agent: /health 只给启动探针用，不解析 Authorization，也不调用 gRPC。
@@ -128,47 +125,31 @@ func Middleware(next http.Handler) http.Handler {
 		entity := "local"
 		source := SourceLegacy
 
-		if cookie, err := r.Cookie(PortalCookieName); err == nil {
-			if uid, err := VerifyPortalToken(cookie.Value); err == nil {
-				entity = uid
-				source = SourceCookie
-			} else {
-				warnCookieRejected(err)
-			}
-		}
-
-		if source != SourceCookie {
-			header := r.Header.Get("Authorization")
-			// Agent: 没有 Authorization 时不发起认证，归属保持 local。
-			if header != "" {
-				apiKey := extractAPIKey(header)
-				// Agent: 解析出的 key 为空时同样不调用，归属保持 local。
-				if apiKey != "" {
-					lookup := activeLookup()
-					// 显式 legacy 模式没有校验器：忽略 Authorization，保持 local，
-					// 否则真实 wandb 客户端（会带 Basic/Bearer）全部 500。
-					// 非 legacy 时缺少校验器仍是配置错误，失败关闭。
-					if lookup == nil {
-						if !AllowLegacyAuth() {
-							writeAuthFailure(w, http.StatusInternalServerError)
-							return
-						}
-					} else {
-						// Agent: 一次请求只在这里换 user_id，后续 handler 只读 context。
-						userID, status := lookup.Lookup(r.Context(), apiKey)
-						if status != 0 {
-							writeAuthFailure(w, status)
-							return
-						}
-						// Agent: 成功结果必须是非空 user_id，空串不能写成 entity。
-						if userID == "" {
-							writeAuthFailure(w, http.StatusInternalServerError)
-							return
-						}
-						entity = userID
-						source = SourceBearer
-					}
+		header := r.Header.Get("Authorization")
+		// Agent: 没有 Authorization 时不发起认证，归属保持 local。
+		if header != "" {
+			apiKey := extractAPIKey(header)
+			// Agent: 解析出的 key 为空时同样不调用，归属保持 local。
+			if apiKey != "" {
+				lookup := activeLookup()
+				// Agent: 有 key 但没有客户端时不能退回 key 本身，按内部错误结束。
+				if lookup == nil {
+					writeAuthFailure(w, http.StatusInternalServerError)
+					return
 				}
+				// Agent: 一次请求只在这里换 user_id，后续 handler 只读 context。
+				userID, status := lookup.Lookup(r.Context(), apiKey)
+				if status != 0 {
+					writeAuthFailure(w, status)
+					return
+				}
+				// Agent: 成功结果必须是非空 user_id，空串不能写成 entity。
+				if userID == "" {
+					writeAuthFailure(w, http.StatusInternalServerError)
+					return
+				}
+				entity = userID
+				source = SourceBearer
 			}
 		}
 
@@ -179,12 +160,10 @@ func Middleware(next http.Handler) http.Handler {
 }
 
 // RequestScoped reports whether entity isolation must be applied to this
-// request. Verified identities are always scoped, even when the portal secret
-// is absent; legacy anonymous mode is only unscoped when explicitly enabled.
+// request. Only a verified identity is scoped: the portal cookie (Console
+// reads) or an API key resolved by Middleware. Requests without either stay
+// unscoped, which is how master's token-based file routes behaved.
 func RequestScoped(ctx context.Context) bool {
-	if Enforced() {
-		return true
-	}
 	switch SourceFromContext(ctx) {
 	case SourceCookie, SourceBearer:
 		return true
@@ -193,12 +172,15 @@ func RequestScoped(ctx context.Context) bool {
 	}
 }
 
-// RequirePortalSession gates cookie-only Console paths (HTML UI and the global
-// perf/admin routes). It never accepts a Bearer key.
+// RequirePortalSession gates cookie-only Console paths (HTML UI and the
+// global perf/admin routes). The cookie is verified here, not in the global
+// Middleware, so write requests never touch the portal login at all.
 func RequirePortalSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if Enforced() && SourceFromContext(r.Context()) != SourceCookie {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if uid, ok := portalUIDFromCookie(r); ok {
+			ctx := context.WithValue(r.Context(), entityKey, uid)
+			ctx = context.WithValue(ctx, sourceKey, SourceCookie)
+			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 		// Bearer-only deployments can verify API keys, but they cannot verify
@@ -208,8 +190,41 @@ func RequirePortalSession(next http.Handler) http.Handler {
 			http.Error(w, "portal authentication is not configured", http.StatusServiceUnavailable)
 			return
 		}
+		// Legacy no-auth mode keeps the local single-user behavior.
+		if !Enforced() {
+			next.ServeHTTP(w, r)
+			return
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	})
+}
+
+// OptionalPortalSession resolves a valid portal cookie when one is present but
+// never rejects the request. Token-based file routes use it so a logged-in
+// browser keeps its uid while API-key clients and anonymous token holders keep
+// working as they do on master.
+func OptionalPortalSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if uid, ok := portalUIDFromCookie(r); ok {
+			ctx := context.WithValue(r.Context(), entityKey, uid)
+			ctx = context.WithValue(ctx, sourceKey, SourceCookie)
+			r = r.WithContext(ctx)
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func portalUIDFromCookie(r *http.Request) (string, bool) {
+	cookie, err := r.Cookie(PortalCookieName)
+	if err != nil {
+		return "", false
+	}
+	uid, err := VerifyPortalToken(cookie.Value)
+	if err != nil {
+		warnCookieRejected(err)
+		return "", false
+	}
+	return uid, true
 }
 
 func SourceFromContext(ctx context.Context) string {

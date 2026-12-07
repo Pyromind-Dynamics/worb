@@ -115,8 +115,6 @@ func (r *mutationResolver) UpsertBucket(ctx context.Context, input *UpsertBucket
 	}
 	// Agent: entity 固定为 Middleware 写入的 user_id，不使用客户端传入的 entity。
 	params.Entity = auth.EntityFromContext(ctx)
-	// 客户端带 id 更新已有 run 时，store 需要校验它属于当前 entity。
-	params.EnforceEntity = auth.RequestScoped(ctx)
 	if project != nil {
 		params.Project = *project
 	} else {
@@ -249,9 +247,9 @@ func (r *mutationResolver) CreateArtifact(ctx context.Context, input CreateArtif
 		projectName = *input.ProjectName
 	}
 	// Agent: 忽略 input.EntityName，归属取本次请求的 user_id。
-	proj, err := r.Store.GetProjectByName(auth.EntityFromContext(ctx), projectName)
+	proj, err := r.Store.EnsureProject(auth.EntityFromContext(ctx), projectName)
 	if err != nil {
-		return nil, fmt.Errorf("find project: %w", err)
+		return nil, err
 	}
 
 	run, err := r.Store.GetRunByName(proj.ID, input.RunName)
@@ -278,34 +276,8 @@ func (r *mutationResolver) CreateArtifact(ctx context.Context, input CreateArtif
 	}, nil
 }
 
-// artifactOwnedBy 要求按 id 操作 artifact 时属于当前 entity。
-func (r *mutationResolver) artifactOwnedBy(ctx context.Context, artifact *store.Artifact) bool {
-	if artifact == nil {
-		return false
-	}
-	if !auth.RequestScoped(ctx) {
-		return true
-	}
-	run, err := r.Store.GetRun(artifact.RunID)
-	if err != nil {
-		return false
-	}
-	project, err := r.Store.GetProject(run.ProjectID)
-	if err != nil {
-		return false
-	}
-	return project.Entity == auth.EntityFromContext(ctx)
-}
-
 // CommitArtifact is the resolver for the commitArtifact field.
 func (r *mutationResolver) CommitArtifact(ctx context.Context, input CommitArtifactInput) (*CommitArtifactPayload, error) {
-	artifact, err := r.Store.GetArtifact(input.ArtifactID)
-	if err != nil {
-		return nil, fmt.Errorf("find artifact: %w", err)
-	}
-	if !r.artifactOwnedBy(ctx, artifact) {
-		return nil, fmt.Errorf("artifact not found")
-	}
 	digest := ""
 	if input.Digest != nil {
 		digest = *input.Digest
@@ -329,9 +301,6 @@ func (r *mutationResolver) CreateArtifactManifest(ctx context.Context, input Cre
 	artifact, err := r.Store.GetArtifact(input.ArtifactID)
 	if err != nil {
 		return nil, fmt.Errorf("find artifact: %w", err)
-	}
-	if !r.artifactOwnedBy(ctx, artifact) {
-		return nil, fmt.Errorf("artifact not found")
 	}
 	name, err := store.CleanObjectName(input.Name)
 	if err != nil {
@@ -363,9 +332,6 @@ func (r *mutationResolver) CreateArtifactFiles(ctx context.Context, input Create
 	artifact, err := r.Store.GetArtifact(input.ArtifactID)
 	if err != nil {
 		return nil, fmt.Errorf("find artifact: %w", err)
-	}
-	if !r.artifactOwnedBy(ctx, artifact) {
-		return nil, fmt.Errorf("artifact not found")
 	}
 	// Agent: entity 是 Middleware 写入的 user_id。
 	entity := auth.EntityFromContext(ctx)
@@ -402,9 +368,9 @@ func (r *mutationResolver) CreateRunFiles(ctx context.Context, input CreateRunFi
 		projectName = *input.ProjectName
 	}
 	// Agent: 忽略 input.EntityName，归属取本次请求的 user_id。
-	proj, err := r.Store.GetProjectByName(auth.EntityFromContext(ctx), projectName)
+	proj, err := r.Store.EnsureProject(auth.EntityFromContext(ctx), projectName)
 	if err != nil {
-		return nil, fmt.Errorf("find project: %w", err)
+		return nil, err
 	}
 
 	run, err := r.Store.GetRunByName(proj.ID, input.RunName)
@@ -578,11 +544,7 @@ func (r *queryResolver) Project(ctx context.Context, name *string, entityName *s
 	// Agent: 按本次请求的 user_id 归属项目。
 	entity := auth.EntityFromContext(ctx)
 
-	proj, err := r.Store.GetProjectByName(entity, projectName)
-	if errors.Is(err, sql.ErrNoRows) {
-		// 查询不创建项目；项目由 upsertBucket 负责创建，避免留下空壳。
-		return nil, nil
-	}
+	proj, err := r.Store.EnsureProject(entity, projectName)
 	if err != nil {
 		return nil, err
 	}
@@ -610,11 +572,7 @@ func (r *queryResolver) Model(ctx context.Context, name *string, entityName *str
 	// Agent: 按本次请求的 user_id 归属项目。
 	entity := auth.EntityFromContext(ctx)
 
-	proj, err := r.Store.GetProjectByName(entity, projectName)
-	if errors.Is(err, sql.ErrNoRows) {
-		// 查询不创建项目；项目由 upsertBucket 负责创建，避免留下空壳。
-		return nil, nil
-	}
+	proj, err := r.Store.EnsureProject(entity, projectName)
 	if err != nil {
 		return nil, err
 	}

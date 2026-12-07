@@ -67,7 +67,9 @@ func TestServeHTTPLogsParamsWhenBodyIsInvalid(t *testing.T) {
 	}
 }
 
-func TestServeHTTPDoesNotCreateProjectForUnknownRun(t *testing.T) {
+// 与 master 一致：file_stream 先 EnsureProject，再查 run。run 不存在时返回 404，
+// 但 project 已经按当前 entity 创建。
+func TestServeHTTPCreatesProjectForUnknownRun(t *testing.T) {
 	db := openTestDB(t)
 	body := []byte(`{"files":{}}`)
 
@@ -82,8 +84,8 @@ func TestServeHTTPDoesNotCreateProjectForUnknownRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListProjects: %v", err)
 	}
-	if len(projects) != 0 {
-		t.Fatalf("unknown run must not create a project: %+v", projects)
+	if len(projects) != 1 || projects[0].Name != "missing" {
+		t.Fatalf("project = %+v, want one local/missing project", projects)
 	}
 }
 

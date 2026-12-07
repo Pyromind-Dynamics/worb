@@ -1,9 +1,7 @@
 package filestream
 
 import (
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -38,14 +36,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	project := chi.URLParam(r, "project")
 	runName := chi.URLParam(r, "run")
 
-	proj, err := h.Store.GetProjectByName(entity, project)
-	if errors.Is(err, sql.ErrNoRows) {
-		// 这里不能创建项目：run 还没准备好时先建项目会留下没有 run 的空壳。
-		http.Error(w, "project not found", http.StatusNotFound)
-		return
-	}
+	proj, err := h.Store.EnsureProject(entity, project)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("find project: %v", err), http.StatusInternalServerError)
+		http.Error(w, fmt.Sprintf("ensure project: %v", err), http.StatusInternalServerError)
 		return
 	}
 

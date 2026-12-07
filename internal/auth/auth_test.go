@@ -178,24 +178,21 @@ func TestMiddlewareWithoutLookup(t *testing.T) {
 	}
 }
 
-// TestMiddlewareLegacyModeIgnoresAuthorization 确认显式 legacy 模式下真实 wandb 客户端带的
-// Authorization 不会让请求 500，归属保持 local。
-func TestMiddlewareLegacyModeIgnoresAuthorization(t *testing.T) {
+// TestMiddlewareLegacyModeStillFailsWithoutLookup 与 master 一致：显式 legacy 模式下
+// 带了 Authorization 但没有 gRPC 客户端时仍回 500，不会静默降级成 local。
+func TestMiddlewareLegacyModeStillFailsWithoutLookup(t *testing.T) {
 	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "true")
 	useLookup(t, nil)
-	entity := ""
-	source := ""
-	handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		entity = EntityFromContext(r.Context())
-		source = SourceFromContext(r.Context())
-		w.WriteHeader(http.StatusNoContent)
+	called := false
+	handler := Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		called = true
 	}))
 	req := httptest.NewRequest(http.MethodPost, "/graphql", nil)
 	req.Header.Set("Authorization", "Basic YXBpOmtleQ==")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNoContent || entity != "local" || source != SourceLegacy {
-		t.Fatalf("status=%d entity=%q source=%q", rec.Code, entity, source)
+	if called || rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status=%d called=%v", rec.Code, called)
 	}
 }
 
@@ -565,7 +562,8 @@ func TestAllowLegacyAuth(t *testing.T) {
 	}
 }
 
-func TestMiddlewareCookiePreferredOverBearer(t *testing.T) {
+// 写入路径与 master 一致：全局 Middleware 只看 Authorization，不读门户 cookie。
+func TestMiddlewareIgnoresPortalCookie(t *testing.T) {
 	usePortalSecret(t, "portal-secret")
 
 	fake := &fakeLookup{userID: "99"}
@@ -583,11 +581,34 @@ func TestMiddlewareCookiePreferredOverBearer(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer key")
 	req.AddCookie(&http.Cookie{Name: PortalCookieName, Value: token})
 	handler.ServeHTTP(httptest.NewRecorder(), req)
-	if entity != "42" || source != SourceCookie {
+	if entity != "99" || source != SourceBearer {
 		t.Fatalf("entity=%q source=%q", entity, source)
 	}
-	if fake.calls != 0 {
-		t.Fatalf("cookie request called lookup %d times", fake.calls)
+	if fake.calls != 1 {
+		t.Fatalf("bearer request called lookup %d times", fake.calls)
+	}
+}
+
+// 读路径自己校验 cookie，并把 uid 写回 context。
+func TestRequirePortalSessionAcceptsCookie(t *testing.T) {
+	usePortalSecret(t, "portal-secret")
+
+	token := signPortalToken(t, "portal-secret", map[string]any{
+		"uid": 42,
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	var entity, source string
+	handler := Middleware(RequirePortalSession(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entity = EntityFromContext(r.Context())
+		source = SourceFromContext(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	})))
+	req := httptest.NewRequest("GET", "/api/projects", nil)
+	req.AddCookie(&http.Cookie{Name: PortalCookieName, Value: token})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent || entity != "42" || source != SourceCookie {
+		t.Fatalf("status=%d entity=%q source=%q", rec.Code, entity, source)
 	}
 }
 
@@ -641,5 +662,59 @@ func TestRequestScopedForBearerIdentityWithoutPortalSecret(t *testing.T) {
 	handler.ServeHTTP(httptest.NewRecorder(), req)
 	if !scoped {
 		t.Fatal("bearer identity must be entity-scoped")
+	}
+}
+
+// 只有已验证身份才做 entity 隔离。匿名请求即使启用了门户 JWT 也不能被当作
+// 已登录（否则 /files/upload/* 这种组外 token 路由会误判为越权）。
+func TestRequestScopedOnlyForVerifiedIdentity(t *testing.T) {
+	usePortalSecret(t, "portal-secret")
+
+	for _, tc := range []struct {
+		source string
+		want   bool
+	}{
+		{SourceCookie, true},
+		{SourceBearer, true},
+		{SourceLegacy, false},
+		{"", false},
+	} {
+		ctx := context.WithValue(context.Background(), sourceKey, tc.source)
+		if got := RequestScoped(ctx); got != tc.want {
+			t.Fatalf("source=%q scoped=%v want %v", tc.source, got, tc.want)
+		}
+	}
+}
+
+// token 文件路由的 cookie 身份是可选的：有合法 cookie 就按 uid 隔离，
+// 没有 cookie 时放行并保持 local（与 master 一致）。
+func TestOptionalPortalSessionResolvesCookieWithoutRejecting(t *testing.T) {
+	usePortalSecret(t, "portal-secret")
+	token := signPortalToken(t, "portal-secret", map[string]any{
+		"uid": 42,
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+
+	var entity, source string
+	handler := Middleware(OptionalPortalSession(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entity = EntityFromContext(r.Context())
+		source = SourceFromContext(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	})))
+
+	req := httptest.NewRequest("GET", "/files/upload/run-1", nil)
+	req.AddCookie(&http.Cookie{Name: PortalCookieName, Value: token})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent || entity != "42" || source != SourceCookie {
+		t.Fatalf("cookie status=%d entity=%q source=%q", rec.Code, entity, source)
+	}
+
+	entity, source = "", ""
+	req = httptest.NewRequest("GET", "/files/upload/run-1", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent || entity != "local" || source != SourceLegacy {
+		t.Fatalf("anonymous status=%d entity=%q source=%q", rec.Code, entity, source)
 	}
 }

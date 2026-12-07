@@ -22,7 +22,8 @@ func TestUpsertRunRejectsDeletedRunIDWithoutCreatingProject(t *testing.T) {
 	}
 }
 
-func TestUpsertRunEnforcesEntityForClientID(t *testing.T) {
+// 与 master 一致：带客户端 id 命中已有 run 时直接更新，不再额外校验 entity。
+func TestUpsertRunUpdatesExistingRunByClientID(t *testing.T) {
 	db := setupTestDB(t)
 	owned, err := db.UpsertRun(UpsertRunParams{Entity: "1000000001", Project: "entity-guard", Name: "r1"})
 	if err != nil {
@@ -31,22 +32,11 @@ func TestUpsertRunEnforcesEntityForClientID(t *testing.T) {
 
 	if _, err := db.UpsertRun(UpsertRunParams{
 		ID: owned.ID, Entity: "1000000002", Project: "entity-guard", Name: "r1",
-		State: "finished", EnforceEntity: true,
-	}); err == nil {
-		t.Fatal("cross-entity update must fail")
+		State: "finished",
+	}); err != nil {
+		t.Fatalf("update by client id: %v", err)
 	}
 	got, err := db.GetRun(owned.ID)
-	if err != nil || got.State == "finished" {
-		t.Fatalf("victim run changed: %+v %v", got, err)
-	}
-
-	if _, err := db.UpsertRun(UpsertRunParams{
-		ID: owned.ID, Entity: "1000000001", Project: "entity-guard", Name: "r1",
-		State: "finished", EnforceEntity: true,
-	}); err != nil {
-		t.Fatalf("same-entity update: %v", err)
-	}
-	got, err = db.GetRun(owned.ID)
 	if err != nil || got.State != "finished" {
 		t.Fatalf("state=%q err=%v", got.State, err)
 	}
