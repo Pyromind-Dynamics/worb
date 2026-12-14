@@ -3,19 +3,61 @@ package auth
 import (
 	"context"
 	"encoding/base64"
+	"log"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
+	"time"
 )
 
 type contextKey string
 
-const entityKey contextKey = "entity"
+const (
+	entityKey contextKey = "entity"
+	sourceKey contextKey = "source"
+)
+
+const (
+	SourceCookie = "cookie"
+	SourceBearer = "bearer"
+	SourceLegacy = "legacy"
+)
 
 const (
 	bodyInvalidKey    = "invalid key"
 	bodyInternalError = "internal error"
 )
+
+var (
+	cookieWarnMu   sync.Mutex
+	cookieWarnLast time.Time
+)
+
+// warnCookieRejected 限流记录门户 cookie 被拒的原因，便于区分密钥不一致、
+// 过期、环境不匹配和 uid 缺失。日志不含 token。
+func warnCookieRejected(err error) {
+	now := time.Now()
+	cookieWarnMu.Lock()
+	if now.Sub(cookieWarnLast) < time.Minute {
+		cookieWarnMu.Unlock()
+		return
+	}
+	cookieWarnLast = now
+	cookieWarnMu.Unlock()
+	log.Printf("[auth] portal cookie rejected: %v", err)
+}
+
+// AllowLegacyAuth allows running without any auth configuration. It exists
+// only for local single-user development; production must leave it unset.
+func AllowLegacyAuth() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("WORB_ALLOW_LEGACY_AUTH"))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
 
 // tokenLookup 用 wandb key 换内部 user_id。status 为 0 表示成功，否则是要回给客户端的 HTTP 状态。
 // tokenLookup exchanges a wandb key for the internal user_id. status 0 means success; any other value is the HTTP status for the client.
@@ -45,6 +87,12 @@ func activeLookup() tokenLookup {
 	return currentLookup
 }
 
+// HasLookup reports whether a key lookup is configured. It lets startup fail
+// closed when neither portal JWT nor gRPC lookup nor legacy mode is available.
+func HasLookup() bool {
+	return activeLookup() != nil
+}
+
 // extractAPIKey 从 Authorization 头取出 wandb key。
 // extractAPIKey reads the wandb API key from an Authorization header.
 func extractAPIKey(header string) string {
@@ -63,8 +111,10 @@ func extractAPIKey(header string) string {
 	return header
 }
 
-// Middleware 把本次请求的 user_id 写入 context。没有 key 时 entity 为 local，不调用外部服务。
-// Middleware stores this request's user_id in the context. An empty key stays local and does not call out.
+// Middleware resolves the request identity exactly like master: only the
+// Authorization header is used. No header (or an empty key) stays "local";
+// a present key is resolved through the gRPC lookup. Writes therefore never
+// depend on a portal login or cookie.
 func Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Agent: /health 只给启动探针用，不解析 Authorization，也不调用 gRPC。
@@ -72,40 +122,116 @@ func Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		entity := "local"
+		source := SourceLegacy
+
 		header := r.Header.Get("Authorization")
 		// Agent: 没有 Authorization 时不发起认证，归属保持 local。
-		if header == "" {
-			ctx := context.WithValue(r.Context(), entityKey, "local")
-			next.ServeHTTP(w, r.WithContext(ctx))
-			return
+		if header != "" {
+			apiKey := extractAPIKey(header)
+			// Agent: 解析出的 key 为空时同样不调用，归属保持 local。
+			if apiKey != "" {
+				lookup := activeLookup()
+				// Agent: 有 key 但没有客户端时不能退回 key 本身，按内部错误结束。
+				if lookup == nil {
+					writeAuthFailure(w, http.StatusInternalServerError)
+					return
+				}
+				// Agent: 一次请求只在这里换 user_id，后续 handler 只读 context。
+				userID, status := lookup.Lookup(r.Context(), apiKey)
+				if status != 0 {
+					writeAuthFailure(w, status)
+					return
+				}
+				// Agent: 成功结果必须是非空 user_id，空串不能写成 entity。
+				if userID == "" {
+					writeAuthFailure(w, http.StatusInternalServerError)
+					return
+				}
+				entity = userID
+				source = SourceBearer
+			}
 		}
-		apiKey := extractAPIKey(header)
-		// Agent: 解析出的 key 为空时同样不调用，归属保持 local。
-		if apiKey == "" {
-			ctx := context.WithValue(r.Context(), entityKey, "local")
-			next.ServeHTTP(w, r.WithContext(ctx))
-			return
-		}
-		lookup := activeLookup()
-		// Agent: 有 key 但没有客户端时不能退回 key 本身，按内部错误结束。
-		if lookup == nil {
-			writeAuthFailure(w, http.StatusInternalServerError)
-			return
-		}
-		// Agent: 一次请求只在这里换 user_id，后续 handler 只读 context。
-		userID, status := lookup.Lookup(r.Context(), apiKey)
-		if status != 0 {
-			writeAuthFailure(w, status)
-			return
-		}
-		// Agent: 成功结果必须是非空 user_id，空串不能写成 entity。
-		if userID == "" {
-			writeAuthFailure(w, http.StatusInternalServerError)
-			return
-		}
-		ctx := context.WithValue(r.Context(), entityKey, userID)
+
+		ctx := context.WithValue(r.Context(), entityKey, entity)
+		ctx = context.WithValue(ctx, sourceKey, source)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// RequestScoped reports whether entity isolation must be applied to this
+// request. Only a verified identity is scoped: the portal cookie (Console
+// reads) or an API key resolved by Middleware. Requests without either stay
+// unscoped, which is how master's token-based file routes behaved.
+func RequestScoped(ctx context.Context) bool {
+	switch SourceFromContext(ctx) {
+	case SourceCookie, SourceBearer:
+		return true
+	default:
+		return false
+	}
+}
+
+// RequirePortalSession gates cookie-only Console paths (HTML UI and the
+// global perf/admin routes). The cookie is verified here, not in the global
+// Middleware, so write requests never touch the portal login at all.
+func RequirePortalSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if uid, ok := portalUIDFromCookie(r); ok {
+			ctx := context.WithValue(r.Context(), entityKey, uid)
+			ctx = context.WithValue(ctx, sourceKey, SourceCookie)
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+		// Bearer-only deployments can verify API keys, but they cannot verify
+		// the portal cookie. Do not silently downgrade Console reads to an
+		// anonymous/local identity.
+		if !Enforced() && HasLookup() && !AllowLegacyAuth() {
+			http.Error(w, "portal authentication is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		// Legacy no-auth mode keeps the local single-user behavior.
+		if !Enforced() {
+			next.ServeHTTP(w, r)
+			return
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	})
+}
+
+// OptionalPortalSession resolves a valid portal cookie when one is present but
+// never rejects the request. Token-based file routes use it so a logged-in
+// browser keeps its uid while API-key clients and anonymous token holders keep
+// working as they do on master.
+func OptionalPortalSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if uid, ok := portalUIDFromCookie(r); ok {
+			ctx := context.WithValue(r.Context(), entityKey, uid)
+			ctx = context.WithValue(ctx, sourceKey, SourceCookie)
+			r = r.WithContext(ctx)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func portalUIDFromCookie(r *http.Request) (string, bool) {
+	cookie, err := r.Cookie(PortalCookieName)
+	if err != nil {
+		return "", false
+	}
+	uid, err := VerifyPortalToken(cookie.Value)
+	if err != nil {
+		warnCookieRejected(err)
+		return "", false
+	}
+	return uid, true
+}
+
+func SourceFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(sourceKey).(string); ok {
+		return v
+	}
+	return ""
 }
 
 // writeAuthFailure 用英文纯文本结束本次请求，不调用后续 handler。

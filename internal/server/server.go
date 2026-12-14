@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -102,16 +103,31 @@ func (s *Server) setupRoutes() {
 		return gqlErr
 	})
 
-	// Agent: 启动探针访问这个地址。进程还没通过启动连通检查时不会监听，所以这里不会被打到。
+	// Agent: 启动探针与静态资源保持公开。
 	r.Get("/health", s.handleHealth)
+	r.Handle("/static/*", http.FileServer(http.FS(ui.Static)))
+
+	// Training / wandb write path: same as master — these routes do not
+	// require a portal login session. A request without credentials is
+	// attributed to "local"; a present API key is still resolved to its
+	// user_id through gRPC. Only the Console read routes below enforce the
+	// portal login.
 	r.Handle("/graphql", graphql.BaseURLMiddleware(gqlSrv))
 	r.Handle("/playground", playground.Handler("worb", "/graphql"))
 
 	fsHandler := &filestream.Handler{Store: s.store}
 	r.Post("/files/{entity}/{project}/{run}/file_stream", fsHandler.ServeHTTP)
 
+	// PUT stays exactly like master: uploads are attributed only by the API
+	// key resolved in Middleware (wandb clients never send the portal cookie).
 	r.Put("/files/upload/{token}", s.handleFileUpload)
-	r.Get("/files/upload/{token}", s.handleFileDownload)
+	// Download may be reached from a logged-in browser through the portal
+	// proxy, which forwards only the cookie. Resolve it optionally to keep
+	// entity scoping; requests without a cookie keep master's token access.
+	r.Group(func(r chi.Router) {
+		r.Use(auth.OptionalPortalSession)
+		r.Get("/files/upload/{token}", s.handleFileDownload)
+	})
 
 	r.Get("/api/v1/viewer", func(w http.ResponseWriter, r *http.Request) {
 		// Agent: 回给客户端的 entity 是 user_id。
@@ -129,36 +145,42 @@ func (s *Server) setupRoutes() {
 		json.NewEncoder(w).Encode([]any{})
 	})
 
-	r.Route("/api", func(r chi.Router) {
-		r.Get("/projects", s.apiListProjects)
-		r.Get("/projects/{projectID}/runs", s.apiListRuns)
-		r.Get("/projects/{projectID}/history", s.apiGetProjectHistory)
-		r.Get("/perf", s.apiGetPerf)
-		r.Get("/perf/storage", s.apiGetPerfStorage)
-		r.Get("/perf/storage/fresh", s.apiGetPerfStorageFresh)
-		r.Get("/runs/{runID}", s.apiGetRun)
-		r.Get("/runs/{runID}/history", s.apiGetHistory)
-		r.Get("/runs/{runID}/history/keys", s.apiGetHistoryKeys)
-		r.Get("/runs/{runID}/histograms", s.apiGetHistograms)
-		r.Get("/runs/{runID}/logs", s.apiGetLogs)
-		r.Get("/runs/{runID}/files", s.apiGetFiles)
-		r.Post("/runs/{runID}/fork", s.apiForkRun)
-		r.Delete("/runs/{runID}", s.apiDeleteRun)
-		r.Delete("/projects/{projectID}", s.apiDeleteProject)
-		r.Post("/query", s.apiQuery)
-		r.Get("/admin/wal-stats", s.apiWalStats)
+	// Console read path and HTML UI require a verified portal login session.
+	// Console reads never accept an API key; only the cookie identity is used.
+	r.Group(func(r chi.Router) {
+		r.Use(auth.RequirePortalSession)
+
+		r.Route("/api", func(r chi.Router) {
+			r.Get("/projects", s.apiListProjects)
+			r.Get("/projects/{projectID}", s.apiGetProject)
+			r.Get("/projects/{projectID}/runs", s.apiListRuns)
+			r.Get("/projects/{projectID}/history", s.apiGetProjectHistory)
+			r.Get("/perf", s.apiGetPerf)
+			r.Get("/perf/storage", s.apiGetPerfStorage)
+			r.Get("/perf/storage/fresh", s.apiGetPerfStorageFresh)
+			r.Get("/runs/{runID}", s.apiGetRun)
+			r.Get("/runs/{runID}/history", s.apiGetHistory)
+			r.Get("/runs/{runID}/history/keys", s.apiGetHistoryKeys)
+			r.Get("/runs/{runID}/histograms", s.apiGetHistograms)
+			r.Get("/runs/{runID}/logs", s.apiGetLogs)
+			r.Get("/runs/{runID}/files", s.apiGetFiles)
+			r.Post("/runs/{runID}/fork", s.apiForkRun)
+			r.Delete("/runs/{runID}", s.apiDeleteRun)
+			r.Delete("/projects/{projectID}", s.apiDeleteProject)
+			r.Post("/query", s.apiQuery)
+			r.Get("/admin/wal-stats", s.apiWalStats)
+		})
+
+		r.Get("/", s.uiIndex)
+		r.Get("/projects", http.RedirectHandler("/", http.StatusTemporaryRedirect).ServeHTTP)
+		r.Get("/projects/", http.RedirectHandler("/", http.StatusTemporaryRedirect).ServeHTTP)
+		r.Get("/projects/{projectID}", s.uiProject)
+		r.Get("/runs/{runID}", s.uiRun)
+		r.Get("/perf.html", s.uiPerf)
+
+		r.Get("/{entity}/{project}", s.wandbProjectRedirect)
+		r.Get("/{entity}/{project}/runs/{runName}", s.wandbRunRedirect)
 	})
-
-	r.Handle("/static/*", http.FileServer(http.FS(ui.Static)))
-	r.Get("/", s.uiIndex)
-	r.Get("/projects", http.RedirectHandler("/", http.StatusTemporaryRedirect).ServeHTTP)
-	r.Get("/projects/", http.RedirectHandler("/", http.StatusTemporaryRedirect).ServeHTTP)
-	r.Get("/projects/{projectID}", s.uiProject)
-	r.Get("/runs/{runID}", s.uiRun)
-	r.Get("/perf.html", s.uiPerf)
-
-	r.Get("/{entity}/{project}", s.wandbProjectRedirect)
-	r.Get("/{entity}/{project}/runs/{runName}", s.wandbRunRedirect)
 
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/?notfound="+r.URL.Path, http.StatusTemporaryRedirect)
@@ -168,8 +190,32 @@ func (s *Server) setupRoutes() {
 }
 
 func (s *Server) Run() error {
+	if err := auth.Init(); err != nil {
+		return logStartup("portal jwt", err)
+	}
+	if !auth.Enforced() && !auth.AllowLegacyAuth() && !auth.HasLookup() {
+		return logStartup("auth", fmt.Errorf(
+			"/etc/secrets/web_secret_key and USER_GRPC_ADDR are not configured; set WORB_ALLOW_LEGACY_AUTH=true only for local single-user mode"))
+	}
+	// legacy 的语义是“完全不做鉴权”，同时配置 gRPC 会放行匿名写请求。
+	if auth.AllowLegacyAuth() && auth.HasLookup() {
+		return logStartup("auth", fmt.Errorf(
+			"WORB_ALLOW_LEGACY_AUTH cannot be combined with USER_GRPC_ADDR; remove one of them"))
+	}
 	addr := fmt.Sprintf("%s:%d", s.config.Host, s.config.Port)
 	log.Printf("worb listening on http://%s (db: %s)", addr, s.config.DBEngine)
+	if auth.Enforced() {
+		log.Printf("portal JWT authentication enabled")
+	}
+	if auth.HasLookup() {
+		log.Printf("wandb key lookup enabled")
+	}
+	if !auth.Enforced() && auth.HasLookup() {
+		log.Printf("WARNING: /etc/secrets/web_secret_key is not configured; portal cookie authentication is disabled and Console reads will be rejected")
+	}
+	if !auth.Enforced() && !auth.HasLookup() {
+		log.Printf("WARNING: running in legacy no-auth mode (WORB_ALLOW_LEGACY_AUTH=true)")
+	}
 	// Agent: 端口被占用或地址无效时，先记下原因再把错误交回进程退出。
 	if err := http.ListenAndServe(addr, s.router); err != nil {
 		return logStartup("listen", err)
@@ -198,6 +244,160 @@ func corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) authorizeProject(r *http.Request, projectID string) (*store.Project, bool) {
+	project, err := s.store.GetProject(projectID)
+	if err != nil {
+		return nil, false
+	}
+	if auth.RequestScoped(r.Context()) && project.Entity != auth.EntityFromContext(r.Context()) {
+		return nil, false
+	}
+	return project, true
+}
+
+func (s *Server) authorizeRun(r *http.Request, runID string) (*store.Run, bool) {
+	run, err := s.store.GetRun(runID)
+	if err != nil {
+		return nil, false
+	}
+	project, err := s.store.GetProject(run.ProjectID)
+	if err != nil {
+		return nil, false
+	}
+	if auth.RequestScoped(r.Context()) && project.Entity != auth.EntityFromContext(r.Context()) {
+		return nil, false
+	}
+	return run, true
+}
+
+// stripSQLComments removes line and block comments so a keyword cannot be
+// hidden behind a comment used as a token separator.
+func stripSQLComments(query string) string {
+	var b strings.Builder
+	b.Grow(len(query))
+	for i := 0; i < len(query); {
+		c := query[i]
+		switch {
+		case c == '\'' || c == '"' || c == '`':
+			quote := c
+			b.WriteByte(c)
+			i++
+			for i < len(query) {
+				b.WriteByte(query[i])
+				if query[i] == quote {
+					if i+1 < len(query) && query[i+1] == quote {
+						b.WriteByte(query[i+1])
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+		case c == '-' && i+1 < len(query) && query[i+1] == '-' &&
+			(i+2 == len(query) || query[i+2] <= ' '):
+			// MySQL 只在 -- 后面跟空白/控制字符时才当注释；--2 是两次负号。
+			for i < len(query) && query[i] != '\n' {
+				i++
+			}
+			b.WriteByte(' ')
+		case c == '#':
+			for i < len(query) && query[i] != '\n' {
+				i++
+			}
+			b.WriteByte(' ')
+		case c == '/' && i+1 < len(query) && query[i+1] == '*':
+			i += 2
+			for i+1 < len(query) && !(query[i] == '*' && query[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(query) {
+				i += 2
+			}
+			b.WriteByte(' ')
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String()
+}
+
+var (
+	// SQL 词法里 `)DELETE`、`,LOAD_FILE(` 这类紧贴写法同样是独立 token，
+	// 因此用标识符边界匹配，而不是要求关键字两侧是空格。
+	readonlyBlockedClause = regexp.MustCompile(`(?i)(^|[^a-z0-9_$])(outfile|dumpfile|for\s+update|for\s+share|lock\s+in\s+share\s+mode)([^a-z0-9_$]|$)`)
+	readonlyBlockedFile   = regexp.MustCompile(`(?i)(^|[^a-z0-9_$])(load_file|load_extension|read_csv|read_csv_auto|read_parquet|read_text|read_blob)\s*\(`)
+	readonlyBlockedStmt   = regexp.MustCompile(`(?i)(^|[^a-z0-9_$])(insert|update|delete|replace|drop|alter|attach|detach|pragma|copy|load|install|merge|create|vacuum)([^a-z0-9_$]|$)`)
+)
+
+func isReadOnlyQuery(query string) bool {
+	// MySQL executes /*! ... */ as SQL rather than as a comment; stripping it
+	// would hide a second statement from the checks below.
+	if strings.Contains(query, "/*!") {
+		return false
+	}
+	s := strings.TrimSpace(stripSQLComments(query))
+	if s == "" {
+		return false
+	}
+	trimmed := strings.TrimSpace(strings.TrimSuffix(s, ";"))
+	// 分号只允许出现在末尾；多语句一律拒绝。
+	if strings.Contains(trimmed, ";") {
+		return false
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return false
+	}
+	// 归一化空白后做关键字判断；换行、Tab、/**/ 都可以作为 SQL 词间隔，
+	// 原始文本再看一遍，防止注释剥离被转义引号误导。
+	upper := " " + strings.ToUpper(strings.Join(fields, " ")) + " "
+	rawUpper := " " + strings.ToUpper(strings.Join(strings.Fields(query), " ")) + " "
+	for _, text := range []string{upper, rawUpper} {
+		if readonlyBlockedClause.MatchString(text) || readonlyBlockedFile.MatchString(text) {
+			return false
+		}
+	}
+	switch strings.ToUpper(fields[0]) {
+	case "SELECT":
+		return true
+	case "EXPLAIN":
+		// EXPLAIN ANALYZE 在 MySQL 8.0.19+ 会真正执行被解释的语句。
+		if len(fields) > 1 && strings.EqualFold(fields[1], "ANALYZE") {
+			return false
+		}
+		return true
+	case "WITH":
+		for _, text := range []string{upper, rawUpper} {
+			if readonlyBlockedStmt.MatchString(text) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func isSafeFileToken(token string) bool {
+	if token == "" || len(token) > 128 {
+		return false
+	}
+	for _, r := range token {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '-' || r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // apiListProjects 只返回当前 user_id 下的项目。
 // apiListProjects returns projects owned by the current user_id.
 func (s *Server) apiListProjects(w http.ResponseWriter, r *http.Request) {
@@ -211,13 +411,30 @@ func (s *Server) apiListProjects(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(projects)
 }
 
+// apiGetProject 返回当前 user_id 下的单个项目。项目页按 ID 取项目，避免依赖
+// 列表接口的身份过滤结果；列表为空时仍然可以正确展示该项目的 runs。
+func (s *Server) apiGetProject(w http.ResponseWriter, r *http.Request) {
+	project, ok := s.authorizeProject(r, chi.URLParam(r, "projectID"))
+	if !ok {
+		http.Error(w, "project not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(project)
+}
+
 func (s *Server) apiListRuns(w http.ResponseWriter, r *http.Request) {
 	projectID := chi.URLParam(r, "projectID")
+	if _, ok := s.authorizeProject(r, projectID); !ok {
+		http.Error(w, "project not found", http.StatusNotFound)
+		return
+	}
+	view := r.URL.Query().Get("view")
 	var (
 		runs []*store.Run
 		err  error
 	)
-	if r.URL.Query().Get("view") == "charts" {
+	if view == "charts" {
 		runs, err = s.store.ListRunsLite(projectID)
 	} else {
 		runs, err = s.store.ListRuns(projectID)
@@ -226,15 +443,48 @@ func (s *Server) apiListRuns(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// 空列表固定返回 []，不要把 nil slice 编码成 JSON null。
+	if runs == nil {
+		runs = []*store.Run{}
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(runs)
+	// The charts view is intentionally lightweight (no Config); Max Step needs
+	// Config to resolve custom axes, so it is only added for the full list.
+	if view == "charts" {
+		json.NewEncoder(w).Encode(runs)
+		return
+	}
+	maxSteps, err := s.store.RunMaxSteps(runs)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	type runWithMaxStep struct {
+		*store.Run
+		MaxStep        string `json:"max_step,omitempty"`
+		MaxStepTitle   string `json:"max_step_title,omitempty"`
+		MaxStepSort    string `json:"max_step_sort,omitempty"`
+		MaxStepMissing bool   `json:"max_step_missing,omitempty"`
+	}
+	out := make([]runWithMaxStep, len(runs))
+	for i, run := range runs {
+		cell := maxSteps[run.ID]
+		out[i] = runWithMaxStep{
+			Run:            run,
+			MaxStep:        cell.Text,
+			MaxStepTitle:   cell.Title,
+			MaxStepSort:    cell.Sort,
+			MaxStepMissing: cell.Missing,
+		}
+	}
+	json.NewEncoder(w).Encode(out)
 }
 
 func (s *Server) apiGetRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
-	run, err := s.store.GetRun(runID)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+	run, ok := s.authorizeRun(r, runID)
+	if !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -247,17 +497,30 @@ func (s *Server) apiGetPerf(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiGetPerfStorage(w http.ResponseWriter, r *http.Request) {
+	// 存储排行包含所有租户的项目名/run 名，多租户模式不对外暴露。
+	if auth.Enforced() {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(s.store.CachedStorageUsageSnapshot())
 }
 
 func (s *Server) apiGetPerfStorageFresh(w http.ResponseWriter, r *http.Request) {
+	if auth.Enforced() {
+		http.NotFound(w, r)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(s.store.FreshStorageUsageSnapshot())
 }
 
 func (s *Server) apiDeleteRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
 	// Agent: 软删文件和入队在 DeleteRun 内完成，HTTP 层不再做第二次。
 	if err := s.store.DeleteRun(runID); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -269,6 +532,10 @@ func (s *Server) apiDeleteRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiDeleteProject(w http.ResponseWriter, r *http.Request) {
 	projectID := chi.URLParam(r, "projectID")
+	if _, ok := s.authorizeProject(r, projectID); !ok {
+		http.Error(w, "project not found", http.StatusNotFound)
+		return
+	}
 	// Agent: 软删文件和入队在 DeleteProject 内完成，HTTP 层不再做第二次。
 	if err := s.store.DeleteProject(projectID); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -280,6 +547,10 @@ func (s *Server) apiDeleteProject(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiForkRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
 
 	var req struct {
 		ForkStep    int    `json:"fork_step"`
@@ -313,6 +584,10 @@ func (s *Server) apiForkRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiGetHistoryKeys(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
 	keys, err := s.store.GetHistoryKeys(runID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -324,6 +599,10 @@ func (s *Server) apiGetHistoryKeys(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiGetHistory(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
 	maxPoints, _ := strconv.Atoi(r.URL.Query().Get("maxPoints"))
 	var filterKeys []string
 	if keysParam := r.URL.Query().Get("keys"); keysParam != "" {
@@ -371,6 +650,10 @@ func (s *Server) apiGetHistory(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiGetProjectHistory(w http.ResponseWriter, r *http.Request) {
 	projectID := chi.URLParam(r, "projectID")
+	if _, ok := s.authorizeProject(r, projectID); !ok {
+		http.Error(w, "project not found", http.StatusNotFound)
+		return
+	}
 	maxPoints, _ := strconv.Atoi(r.URL.Query().Get("maxPoints"))
 
 	w.Header().Set("Content-Type", "application/x-ndjson")
@@ -403,6 +686,10 @@ func (s *Server) apiGetProjectHistory(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiGetHistograms(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -432,7 +719,30 @@ func (s *Server) apiGetHistograms(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// sqlConsoleEnabled keeps arbitrary read-only SQL behind an explicit opt-in
+// for local single-user debugging. Authenticated multi-tenant mode never
+// exposes it: any portal user could otherwise read every tenant's rows with
+// their own copied cookie.
+func sqlConsoleEnabled() bool {
+	return sqlConsoleAllowed(auth.Enforced(), auth.AllowLegacyAuth(), sqlConsoleFlag())
+}
+
+func sqlConsoleFlag() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("WORB_ENABLE_SQL_CONSOLE")), "true")
+}
+
+func sqlConsoleAllowed(enforced, legacy, flag bool) bool {
+	if enforced {
+		return false
+	}
+	return legacy || flag
+}
+
 func (s *Server) apiQuery(w http.ResponseWriter, r *http.Request) {
+	if !sqlConsoleEnabled() {
+		http.NotFound(w, r)
+		return
+	}
 	var req struct {
 		SQL string `json:"sql"`
 	}
@@ -442,6 +752,10 @@ func (s *Server) apiQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.SQL == "" {
 		http.Error(w, "sql is required", http.StatusBadRequest)
+		return
+	}
+	if !isReadOnlyQuery(req.SQL) {
+		http.Error(w, "only read-only queries are allowed", http.StatusBadRequest)
 		return
 	}
 
@@ -461,7 +775,7 @@ func (s *Server) wandbProjectRedirect(w http.ResponseWriter, r *http.Request) {
 	entity := chi.URLParam(r, "entity")
 	projectName := chi.URLParam(r, "project")
 	project, err := s.store.GetProjectByName(entity, projectName)
-	if err != nil {
+	if err != nil || (auth.RequestScoped(r.Context()) && project.Entity != auth.EntityFromContext(r.Context())) {
 		http.Error(w, "project not found", http.StatusNotFound)
 		return
 	}
@@ -473,7 +787,7 @@ func (s *Server) wandbRunRedirect(w http.ResponseWriter, r *http.Request) {
 	projectName := chi.URLParam(r, "project")
 	runName := chi.URLParam(r, "runName")
 	project, err := s.store.GetProjectByName(entity, projectName)
-	if err != nil {
+	if err != nil || (auth.RequestScoped(r.Context()) && project.Entity != auth.EntityFromContext(r.Context())) {
 		http.Error(w, "project not found", http.StatusNotFound)
 		return
 	}
@@ -496,10 +810,21 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleFileUpload(w http.ResponseWriter, r *http.Request) {
 	token := chi.URLParam(r, "token")
+	if !isSafeFileToken(token) {
+		http.Error(w, "invalid file token", http.StatusBadRequest)
+		return
+	}
 	// Agent: 无 run-/art- 前缀不落盘，避免写进无法选表的路径。
 	if store.FileKindOf(token) == store.FileKindUnknown {
 		http.Error(w, "invalid file id", http.StatusBadRequest)
 		return
+	}
+	if auth.RequestScoped(r.Context()) {
+		stored, err := s.store.GetStoredFile(token)
+		if err != nil || stored.Entity != auth.EntityFromContext(r.Context()) {
+			http.Error(w, "file not found", http.StatusNotFound)
+			return
+		}
 	}
 	n, err := filecloud.SaveLocal(s.files.Dir, token, r.Body, s.alerts)
 	if err != nil {
@@ -524,8 +849,16 @@ func (s *Server) handleFileUpload(w http.ResponseWriter, r *http.Request) {
 // handleFileDownload returns 404 for a soft-deleted row, the local file when it exists, or a 302 when only the cloud object remains.
 func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 	token := chi.URLParam(r, "token")
+	if !isSafeFileToken(token) {
+		http.NotFound(w, r)
+		return
+	}
 	file, err := s.store.GetStoredFile(token)
 	if err != nil || file.DeletedAt != "" {
+		http.NotFound(w, r)
+		return
+	}
+	if auth.RequestScoped(r.Context()) && file.Entity != auth.EntityFromContext(r.Context()) {
 		http.NotFound(w, r)
 		return
 	}
@@ -547,6 +880,10 @@ func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiGetFiles(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
 	files, err := s.store.ListFiles(runID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -573,6 +910,10 @@ func (s *Server) apiWalStats(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) apiGetLogs(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
 	logs, err := s.store.GetConsoleLogs(runID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

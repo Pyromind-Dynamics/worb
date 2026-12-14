@@ -160,9 +160,10 @@ func TestMiddlewareStopsOnAuthFailure(t *testing.T) {
 	}
 }
 
-// TestMiddlewareWithoutLookup 确认有 key 但没有客户端时回 500，不把 key 写成 entity。
-// TestMiddlewareWithoutLookup checks that a key without a client returns 500 and is not stored as the entity.
+// TestMiddlewareWithoutLookup 确认非 legacy 模式下有 key 但没有客户端时回 500，不把 key 写成 entity。
+// TestMiddlewareWithoutLookup checks that a key without a client returns 500 outside legacy mode and is not stored as the entity.
 func TestMiddlewareWithoutLookup(t *testing.T) {
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "")
 	useLookup(t, nil)
 	called := false
 	handler := Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
@@ -174,6 +175,24 @@ func TestMiddlewareWithoutLookup(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if called || rec.Code != http.StatusInternalServerError || rec.Body.String() != "internal error" {
 		t.Fatalf("status %d body %q called %v", rec.Code, rec.Body.String(), called)
+	}
+}
+
+// TestMiddlewareLegacyModeStillFailsWithoutLookup 与 master 一致：显式 legacy 模式下
+// 带了 Authorization 但没有 gRPC 客户端时仍回 500，不会静默降级成 local。
+func TestMiddlewareLegacyModeStillFailsWithoutLookup(t *testing.T) {
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "true")
+	useLookup(t, nil)
+	called := false
+	handler := Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		called = true
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/graphql", nil)
+	req.Header.Set("Authorization", "Basic YXBpOmtleQ==")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if called || rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status=%d called=%v", rec.Code, called)
 	}
 }
 
@@ -457,6 +476,19 @@ func TestGRPCStartupCheckLogs(t *testing.T) {
 	}
 }
 
+func TestOpenFromEnvSkipsLookupInLegacyMode(t *testing.T) {
+	t.Setenv(envAddr, "")
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "true")
+	SetLookup(nil)
+	t.Cleanup(func() { SetLookup(nil) })
+	if err := OpenFromEnv(); err != nil {
+		t.Fatalf("legacy mode must start without gRPC: %v", err)
+	}
+	if HasLookup() {
+		t.Fatal("legacy mode must not install a lookup")
+	}
+}
+
 // TestLookupCache 确认命中缓存直接返回，失败和过期都会重新调用。
 // TestLookupCache checks that a hit returns directly, while a failure or expiry calls again.
 func TestLookupCache(t *testing.T) {
@@ -516,5 +548,173 @@ func TestLookupCache(t *testing.T) {
 	_, _ = client.Lookup(context.Background(), "third")
 	if q.calls != calls+1 {
 		t.Fatal("401 was cached")
+	}
+}
+
+func TestAllowLegacyAuth(t *testing.T) {
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "true")
+	if !AllowLegacyAuth() {
+		t.Fatal("expected legacy auth to be allowed")
+	}
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "")
+	if AllowLegacyAuth() {
+		t.Fatal("expected legacy auth to be disabled by default")
+	}
+}
+
+// 写入路径与 master 一致：全局 Middleware 只看 Authorization，不读门户 cookie。
+func TestMiddlewareIgnoresPortalCookie(t *testing.T) {
+	usePortalSecret(t, "portal-secret")
+
+	fake := &fakeLookup{userID: "99"}
+	useLookup(t, fake)
+	token := signPortalToken(t, "portal-secret", map[string]any{
+		"uid": 42,
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	var entity, source string
+	handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entity = EntityFromContext(r.Context())
+		source = SourceFromContext(r.Context())
+	}))
+	req := httptest.NewRequest("GET", "/api/projects", nil)
+	req.Header.Set("Authorization", "Bearer key")
+	req.AddCookie(&http.Cookie{Name: PortalCookieName, Value: token})
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+	if entity != "99" || source != SourceBearer {
+		t.Fatalf("entity=%q source=%q", entity, source)
+	}
+	if fake.calls != 1 {
+		t.Fatalf("bearer request called lookup %d times", fake.calls)
+	}
+}
+
+// 读路径自己校验 cookie，并把 uid 写回 context。
+func TestRequirePortalSessionAcceptsCookie(t *testing.T) {
+	usePortalSecret(t, "portal-secret")
+
+	token := signPortalToken(t, "portal-secret", map[string]any{
+		"uid": 42,
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	var entity, source string
+	handler := Middleware(RequirePortalSession(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entity = EntityFromContext(r.Context())
+		source = SourceFromContext(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	})))
+	req := httptest.NewRequest("GET", "/api/projects", nil)
+	req.AddCookie(&http.Cookie{Name: PortalCookieName, Value: token})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent || entity != "42" || source != SourceCookie {
+		t.Fatalf("status=%d entity=%q source=%q", rec.Code, entity, source)
+	}
+}
+
+func TestRequirePortalSessionRejectsBearer(t *testing.T) {
+	usePortalSecret(t, "portal-secret")
+	useLookup(t, &fakeLookup{userID: "99"})
+
+	called := false
+	handler := Middleware(RequirePortalSession(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		called = true
+	})))
+	req := httptest.NewRequest("GET", "/api/projects", nil)
+	req.Header.Set("Authorization", "Bearer key")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if called || rec.Code != http.StatusUnauthorized {
+		t.Fatalf("bearer read status=%d called=%v", rec.Code, called)
+	}
+}
+
+func TestRequirePortalSessionFailsClosedWithoutSecret(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "")
+	useLookup(t, &fakeLookup{userID: "99"})
+
+	called := false
+	handler := Middleware(RequirePortalSession(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		called = true
+	})))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/api/projects", nil))
+	if called || rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("read status=%d called=%v", rec.Code, called)
+	}
+}
+
+func TestRequestScopedForBearerIdentityWithoutPortalSecret(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+	t.Setenv("WORB_ALLOW_LEGACY_AUTH", "")
+	useLookup(t, &fakeLookup{userID: "99"})
+
+	scoped := false
+	handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scoped = RequestScoped(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	req := httptest.NewRequest("GET", "/api/v1/viewer", nil)
+	req.Header.Set("Authorization", "Bearer key")
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+	if !scoped {
+		t.Fatal("bearer identity must be entity-scoped")
+	}
+}
+
+// 只有已验证身份才做 entity 隔离。匿名请求即使启用了门户 JWT 也不能被当作
+// 已登录（否则 /files/upload/* 这种组外 token 路由会误判为越权）。
+func TestRequestScopedOnlyForVerifiedIdentity(t *testing.T) {
+	usePortalSecret(t, "portal-secret")
+
+	for _, tc := range []struct {
+		source string
+		want   bool
+	}{
+		{SourceCookie, true},
+		{SourceBearer, true},
+		{SourceLegacy, false},
+		{"", false},
+	} {
+		ctx := context.WithValue(context.Background(), sourceKey, tc.source)
+		if got := RequestScoped(ctx); got != tc.want {
+			t.Fatalf("source=%q scoped=%v want %v", tc.source, got, tc.want)
+		}
+	}
+}
+
+// token 文件路由的 cookie 身份是可选的：有合法 cookie 就按 uid 隔离，
+// 没有 cookie 时放行并保持 local（与 master 一致）。
+func TestOptionalPortalSessionResolvesCookieWithoutRejecting(t *testing.T) {
+	usePortalSecret(t, "portal-secret")
+	token := signPortalToken(t, "portal-secret", map[string]any{
+		"uid": 42,
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+
+	var entity, source string
+	handler := Middleware(OptionalPortalSession(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entity = EntityFromContext(r.Context())
+		source = SourceFromContext(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	})))
+
+	req := httptest.NewRequest("GET", "/files/upload/run-1", nil)
+	req.AddCookie(&http.Cookie{Name: PortalCookieName, Value: token})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent || entity != "42" || source != SourceCookie {
+		t.Fatalf("cookie status=%d entity=%q source=%q", rec.Code, entity, source)
+	}
+
+	entity, source = "", ""
+	req = httptest.NewRequest("GET", "/files/upload/run-1", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent || entity != "local" || source != SourceLegacy {
+		t.Fatalf("anonymous status=%d entity=%q source=%q", rec.Code, entity, source)
 	}
 }

@@ -67,6 +67,28 @@ func TestServeHTTPLogsParamsWhenBodyIsInvalid(t *testing.T) {
 	}
 }
 
+// 与 master 一致：file_stream 先 EnsureProject，再查 run。run 不存在时返回 404，
+// 但 project 已经按当前 entity 创建。
+func TestServeHTTPCreatesProjectForUnknownRun(t *testing.T) {
+	db := openTestDB(t)
+	body := []byte(`{"files":{}}`)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/files/local/missing/run/file_stream", bytes.NewReader(body))
+	newTestRouter(db).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
+	}
+	projects, err := db.ListProjects("local")
+	if err != nil {
+		t.Fatalf("ListProjects: %v", err)
+	}
+	if len(projects) != 1 || projects[0].Name != "missing" {
+		t.Fatalf("project = %+v, want one local/missing project", projects)
+	}
+}
+
 func openTestDB(t *testing.T) *store.DB {
 	t.Helper()
 	db, err := store.New(t.TempDir(), "sqlite")

@@ -78,18 +78,20 @@ const (
 	SQLListProjectsByEntity      SQLID = 120
 	SQLCountRunsByName           SQLID = 121
 	SQLCountRunsByDisplay        SQLID = 122
-	SQLListRunsLite              SQLID = 123
-	SQLUpdateForkedRun           SQLID = 124
-	SQLInsertForkedRun           SQLID = 125
-	SQLRunSelectByID             SQLID = 126
-	SQLRunSelectByProject        SQLID = 127
-	SQLRunSelectFiltered         SQLID = 128
-	SQLRunSelectNone             SQLID = 129
-	SQLUpdateRunBase             SQLID = 130
-	SQLSetCounterColumn          SQLID = 131
-	SQLInsertArtifact            SQLID = 132
-	SQLSelectArtifact            SQLID = 133
-	SQLCommitArtifact            SQLID = 134
+	// SQLCountRunByIDIncludingDeleted 包含软删行，用来判断客户端复用的 run id 是否被主键占用。
+	SQLCountRunByIDIncludingDeleted SQLID = 458
+	SQLListRunsLite                 SQLID = 123
+	SQLUpdateForkedRun              SQLID = 124
+	SQLInsertForkedRun              SQLID = 125
+	SQLRunSelectByID                SQLID = 126
+	SQLRunSelectByProject           SQLID = 127
+	SQLRunSelectFiltered            SQLID = 128
+	SQLRunSelectNone                SQLID = 129
+	SQLUpdateRunBase                SQLID = 130
+	SQLSetCounterColumn             SQLID = 131
+	SQLInsertArtifact               SQLID = 132
+	SQLSelectArtifact               SQLID = 133
+	SQLCommitArtifact               SQLID = 134
 
 	SQLInsertScalarsPrefix    SQLID = 200
 	SQLInsertRunStepsPrefix   SQLID = 201
@@ -407,22 +409,23 @@ func loadSQLiteSQLs() {
 		SQLCreateFiles: `CREATE TABLE IF NOT EXISTS files (
 			id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), name TEXT NOT NULL, url TEXT,
 			size INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now')))`,
-		SQLIdxSysEvRun:               `CREATE INDEX IF NOT EXISTS idx_system_events_run_id ON system_events(run_id)`,
-		SQLIdxConsLogRun:             `CREATE INDEX IF NOT EXISTS idx_console_logs_run_id ON console_logs(run_id)`,
-		SQLIdxRunsProject:            `CREATE INDEX IF NOT EXISTS idx_runs_project_id ON runs(project_id)`,
-		SQLAlterRunDel:               `ALTER TABLE runs ADD COLUMN deleted_at TEXT`,
-		SQLAlterProjDel:              `ALTER TABLE projects ADD COLUMN deleted_at TEXT`,
-		SQLAlterRecvHist:             `ALTER TABLE runs ADD COLUMN received_history_count INTEGER DEFAULT 0`,
-		SQLAlterForkRun:              `ALTER TABLE runs ADD COLUMN fork_run_id TEXT`,
-		SQLAlterForkStep:             `ALTER TABLE runs ADD COLUMN fork_step INTEGER`,
-		SQLCreateRunKeys:             `CREATE TABLE IF NOT EXISTS run_keys (run_id TEXT NOT NULL REFERENCES runs(id), key TEXT NOT NULL, PRIMARY KEY (run_id, key)) WITHOUT ROWID`,
-		SQLIdxScalarsStep:            `CREATE INDEX IF NOT EXISTS idx_history_scalars_run_step ON history_scalars(run_id, step)`,
-		SQLIdxRunSteps:               `CREATE INDEX IF NOT EXISTS idx_run_steps_run_step ON run_steps(run_id, step)`,
-		SQLSelectProjectByEntityName: `SELECT id, entity, name, created_at FROM projects WHERE entity = ? AND name = ? AND deleted_at IS NULL`,
-		SQLInsertProject:             `INSERT INTO projects (id, entity, name) VALUES (?, ?, ?)`,
-		SQLSelectRunIDExists:         `SELECT id FROM runs WHERE id = ? AND deleted_at IS NULL`,
-		SQLSelectRunIDByName:         `SELECT id FROM runs WHERE project_id = ? AND name = ? AND deleted_at IS NULL`,
-		SQLSelectRunIDByDisplay:      `SELECT id FROM runs WHERE project_id = ? AND display_name = ? AND deleted_at IS NULL`,
+		SQLIdxSysEvRun:                  `CREATE INDEX IF NOT EXISTS idx_system_events_run_id ON system_events(run_id)`,
+		SQLIdxConsLogRun:                `CREATE INDEX IF NOT EXISTS idx_console_logs_run_id ON console_logs(run_id)`,
+		SQLIdxRunsProject:               `CREATE INDEX IF NOT EXISTS idx_runs_project_id ON runs(project_id)`,
+		SQLAlterRunDel:                  `ALTER TABLE runs ADD COLUMN deleted_at TEXT`,
+		SQLAlterProjDel:                 `ALTER TABLE projects ADD COLUMN deleted_at TEXT`,
+		SQLAlterRecvHist:                `ALTER TABLE runs ADD COLUMN received_history_count INTEGER DEFAULT 0`,
+		SQLAlterForkRun:                 `ALTER TABLE runs ADD COLUMN fork_run_id TEXT`,
+		SQLAlterForkStep:                `ALTER TABLE runs ADD COLUMN fork_step INTEGER`,
+		SQLCreateRunKeys:                `CREATE TABLE IF NOT EXISTS run_keys (run_id TEXT NOT NULL REFERENCES runs(id), key TEXT NOT NULL, PRIMARY KEY (run_id, key)) WITHOUT ROWID`,
+		SQLIdxScalarsStep:               `CREATE INDEX IF NOT EXISTS idx_history_scalars_run_step ON history_scalars(run_id, step)`,
+		SQLIdxRunSteps:                  `CREATE INDEX IF NOT EXISTS idx_run_steps_run_step ON run_steps(run_id, step)`,
+		SQLSelectProjectByEntityName:    `SELECT id, entity, name, created_at FROM projects WHERE entity = ? AND name = ? AND deleted_at IS NULL`,
+		SQLInsertProject:                `INSERT INTO projects (id, entity, name) VALUES (?, ?, ?)`,
+		SQLSelectRunIDExists:            `SELECT id FROM runs WHERE id = ? AND deleted_at IS NULL`,
+		SQLSelectRunIDByName:            `SELECT id FROM runs WHERE project_id = ? AND name = ? AND deleted_at IS NULL`,
+		SQLSelectRunIDByDisplay:         `SELECT id FROM runs WHERE project_id = ? AND display_name = ? AND deleted_at IS NULL`,
+		SQLCountRunByIDIncludingDeleted: `SELECT COUNT(*) FROM runs WHERE id = ?`,
 		SQLInsertRun: `INSERT INTO runs (id, project_id, name, display_name, config, summary, state, host, program, git_commit, tags, notes, group_name, job_type, sweep_name)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		SQLFinishRun:               `UPDATE runs SET state = 'finished', updated_at = current_timestamp WHERE id = ?`,
@@ -602,11 +605,12 @@ func loadMySQLSQLs() {
 		SQLIdxScalarsStep: `SELECT 1`,
 		SQLIdxRunSteps:    `SELECT 1`,
 
-		SQLSelectProjectByEntityName: `SELECT id, entity, name, created_at FROM projects WHERE entity = ? AND name = ? AND deleted_at IS NULL`,
-		SQLInsertProject:             `INSERT INTO projects (id, entity, name) VALUES (?, ?, ?)`,
-		SQLSelectRunIDExists:         `SELECT id FROM runs WHERE id = ? AND deleted_at IS NULL`,
-		SQLSelectRunIDByName:         `SELECT id FROM runs WHERE project_id = ? AND name = ? AND deleted_at IS NULL`,
-		SQLSelectRunIDByDisplay:      `SELECT id FROM runs WHERE project_id = ? AND display_name = ? AND deleted_at IS NULL`,
+		SQLSelectProjectByEntityName:    `SELECT id, entity, name, created_at FROM projects WHERE entity = ? AND name = ? AND deleted_at IS NULL`,
+		SQLInsertProject:                `INSERT INTO projects (id, entity, name) VALUES (?, ?, ?)`,
+		SQLSelectRunIDExists:            `SELECT id FROM runs WHERE id = ? AND deleted_at IS NULL`,
+		SQLSelectRunIDByName:            `SELECT id FROM runs WHERE project_id = ? AND name = ? AND deleted_at IS NULL`,
+		SQLSelectRunIDByDisplay:         `SELECT id FROM runs WHERE project_id = ? AND display_name = ? AND deleted_at IS NULL`,
+		SQLCountRunByIDIncludingDeleted: `SELECT COUNT(*) FROM runs WHERE id = ?`,
 		SQLInsertRun: `INSERT INTO runs (id, project_id, name, display_name, config, summary, state, host, program, git_commit, tags, notes, group_name, job_type, sweep_name)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		SQLFinishRun:               `UPDATE runs SET state = 'finished', updated_at = current_timestamp WHERE id = ?`,
