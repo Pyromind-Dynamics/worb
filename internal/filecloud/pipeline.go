@@ -99,6 +99,32 @@ func (p *Pipeline) Sign(ctx context.Context, key string) (string, error) {
 	return p.cloud.SignedURL(ctx, key, 24*time.Hour)
 }
 
+// SignAttachment 同 Sign，并让对象存储以附件形式返回、带上原始文件名。
+// SignAttachment is Sign with a response Content-Disposition so the browser saves the object.
+func (p *Pipeline) SignAttachment(ctx context.Context, key, filename string) (string, error) {
+	if p == nil || p.cloud == nil || key == "" {
+		return "", errors.New("no cloud client")
+	}
+	return p.cloud.SignedURLAttachment(ctx, key, AttachmentDisposition(filename, ""), 24*time.Hour)
+}
+
+// AttachmentDisposition 生成 Content-Disposition 值。文件名优先用 name，缺失时用 fallback；
+// 两个都为空时只声明 attachment。非 ASCII 文件名由 FormatMediaType 转成 RFC 2231 形式。
+// AttachmentDisposition builds a Content-Disposition value. name wins over fallback;
+// with neither it is a bare attachment. FormatMediaType encodes non-ASCII names as RFC 2231.
+func AttachmentDisposition(name, fallback string) string {
+	if name == "" {
+		name = fallback
+	}
+	if name == "" {
+		return "attachment"
+	}
+	if v := mime.FormatMediaType("attachment", map[string]string{"filename": name}); v != "" {
+		return v
+	}
+	return "attachment"
+}
+
 func (p *Pipeline) uploadLoop() {
 	for {
 		select {

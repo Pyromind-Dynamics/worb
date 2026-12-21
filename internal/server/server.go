@@ -619,6 +619,13 @@ func (s *Server) apiGetHistory(w http.ResponseWriter, r *http.Request) {
 			xMax = &f
 		}
 	}
+	// Agent: 图表级最大 step 让所有 run 共用一套分 band 抽样；没有它时维持逐 key 抽样。
+	var sampleMaxStep float64
+	if v := r.URL.Query().Get("sampleMaxStep"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+			sampleMaxStep = f
+		}
+	}
 
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -627,7 +634,7 @@ func (s *Server) apiGetHistory(w http.ResponseWriter, r *http.Request) {
 	enc := json.NewEncoder(w)
 	n := 0
 
-	err := s.store.StreamHistoryScalars(runID, maxPoints, filterKeys, xMin, xMax, func(p store.ScalarPoint) error {
+	err := s.store.StreamHistoryScalarsSampled(runID, maxPoints, sampleMaxStep, filterKeys, xMin, xMax, func(p store.ScalarPoint) error {
 		if err := enc.Encode(p); err != nil {
 			return err
 		}
@@ -821,7 +828,9 @@ func (s *Server) handleFileUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	if auth.RequestScoped(r.Context()) {
 		stored, err := s.store.GetStoredFile(token)
-		if err != nil || stored.Entity != auth.EntityFromContext(r.Context()) {
+		// Agent: 上传和下载必须用同一套归属规则（run → project），否则行上的冗余
+		// entity 一旦漂移，就会出现“能登记、不能写入/读取”。
+		if err != nil || !s.fileBelongsToEntity(stored, auth.EntityFromContext(r.Context())) {
 			http.Error(w, "file not found", http.StatusNotFound)
 			return
 		}
@@ -858,24 +867,49 @@ func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if auth.RequestScoped(r.Context()) && file.Entity != auth.EntityFromContext(r.Context()) {
+	if auth.RequestScoped(r.Context()) && !s.fileBelongsToEntity(file, auth.EntityFromContext(r.Context())) {
 		http.NotFound(w, r)
 		return
 	}
 	if file.LocalPath != "" {
 		if _, err := os.Stat(file.LocalPath); err == nil {
+			// Agent: 本地文件也按附件返回，浏览器一律下载而不是内联渲染；
+			// 本地文件名是 token，这里用登记时的原始文件名。
+			w.Header().Set("Content-Disposition", filecloud.AttachmentDisposition(file.Name, token))
 			http.ServeFile(w, r, file.LocalPath)
 			return
 		}
 	}
 	if file.ObjectKey != "" {
-		url, err := s.cloud.Sign(r.Context(), file.ObjectKey)
+		url, err := s.cloud.SignAttachment(r.Context(), file.ObjectKey, file.Name)
 		if err == nil && url != "" {
 			http.Redirect(w, r, url, http.StatusFound)
 			return
 		}
+		// Agent: 签名失败否则只剩 404，日志里必须留痕，否则线上无法区分“没对象”和“签不出地址”。
+		if err != nil {
+			log.Printf("sign download for %s failed: %v", token, err)
+		}
 	}
 	http.NotFound(w, r)
+}
+
+// fileBelongsToEntity 判断文件是否属于 entity。
+// fileBelongsToEntity reports whether the file belongs to entity.
+// files.entity 只是登记时的冗余列：历史行可能为空，也可能来自旧的 entity 规则，
+// 而列表接口（apiGetFiles）用的是 run → project 的归属。下载必须与列表保持一致，
+// 否则会出现“列表能看到、点下载 404”。
+func (s *Server) fileBelongsToEntity(file *store.StoredFile, entity string) bool {
+	if file == nil {
+		return false
+	}
+	if run, err := s.store.GetRun(file.RunID); err == nil {
+		if project, err := s.store.GetProject(run.ProjectID); err == nil {
+			return project.Entity == entity
+		}
+	}
+	// run/project 已不存在时回退到行上的 entity，保持旧行为。
+	return file.Entity == entity
 }
 
 func (s *Server) apiGetFiles(w http.ResponseWriter, r *http.Request) {

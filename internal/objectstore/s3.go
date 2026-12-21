@@ -270,10 +270,25 @@ func (s *s3API) Delete(ctx context.Context, key string) error {
 // SignedURL 用公网地址生成指定有效期的 GET 地址。
 // SignedURL returns a GET URL on the public endpoint that expires after ttl.
 func (s *s3API) SignedURL(ctx context.Context, key string, ttl time.Duration) (string, error) {
-	out, err := s.presign.PresignGetObject(ctx, &s3.GetObjectInput{
+	return s.signedURL(ctx, key, "", ttl)
+}
+
+// SignedURLAttachment 在 SignedURL 基础上带上 response-content-disposition。
+// SignedURLAttachment adds a response-content-disposition to the signed GET URL.
+// Agent: 该参数必须参与签名，否则 OSS 返回 SignatureDoesNotMatch；SDK 会把它写进规范查询串。
+func (s *s3API) SignedURLAttachment(ctx context.Context, key, contentDisposition string, ttl time.Duration) (string, error) {
+	return s.signedURL(ctx, key, contentDisposition, ttl)
+}
+
+func (s *s3API) signedURL(ctx context.Context, key, contentDisposition string, ttl time.Duration) (string, error) {
+	in := &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(key),
-	}, s3.WithPresignExpires(ttl))
+	}
+	if contentDisposition != "" {
+		in.ResponseContentDisposition = aws.String(contentDisposition)
+	}
+	out, err := s.presign.PresignGetObject(ctx, in, s3.WithPresignExpires(ttl))
 	if err != nil {
 		return "", err
 	}

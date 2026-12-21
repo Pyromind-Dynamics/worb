@@ -130,6 +130,10 @@ const (
 	SQLMaxValuesByRunKey     SQLID = 232
 	SQLMaxScalarStepByRunKey SQLID = 233
 	SQLMaxHistStepByRunKey   SQLID = 234
+	// Agent: 抽样用真实行计数和按内部 step 对齐横轴的联表查询。
+	SQLCountScalarsByKey   SQLID = 235
+	SQLCountScalarsOnAxis  SQLID = 236
+	SQLSelectScalarsOnAxis SQLID = 237
 
 	SQLSelectDeletedRun     SQLID = 300
 	SQLSelectDeletedProject SQLID = 301
@@ -517,6 +521,14 @@ func loadSQLiteSQLs() {
 		// Agent: {in} 按本次 run 数量替换。按指标取出内部 step 最大值，调用方再排除定义横轴的指标。
 		SQLMaxScalarStepByRunKey: `SELECT run_id, key, MAX(step) FROM history_scalars WHERE run_id IN ({in}) GROUP BY run_id, key`,
 		SQLMaxHistStepByRunKey:   `SELECT run_id, key, MAX(step) FROM history_histograms WHERE run_id IN ({in}) GROUP BY run_id, key`,
+		SQLCountScalarsByKey:     `SELECT COUNT(*) FROM history_scalars WHERE run_id = ? AND key = ?%s`,
+		SQLCountScalarsOnAxis: `SELECT COUNT(*) FROM history_scalars s JOIN history_scalars a
+			ON a.run_id = s.run_id AND a.step = s.step AND a.key = ?
+			WHERE s.run_id = ? AND s.key = ? AND s.step >= ? AND s.step <= ?`,
+		SQLSelectScalarsOnAxis: `SELECT a.value, s.value, s.step FROM history_scalars s JOIN history_scalars a
+			ON a.run_id = s.run_id AND a.step = s.step AND a.key = ?
+			WHERE s.run_id = ? AND s.key = ? AND s.step >= ? AND s.step <= ?
+			ORDER BY s.step`,
 
 		SQLSelectDeletedRun: `SELECT id FROM runs WHERE deleted_at IS NOT NULL LIMIT 1`,
 		// Agent: 按 id 排序取前 N 个软删 run。N 为暂缓中的 run 数加 1，保证至少有一个不在暂缓里的候选。
@@ -701,6 +713,14 @@ func loadMySQLSQLs() {
 		// Agent: {in} 按本次 run 数量替换。按指标取出内部 step 最大值，调用方再排除定义横轴的指标。
 		SQLMaxScalarStepByRunKey: `SELECT run_id, ` + "`key`" + `, MAX(step) FROM history_scalars WHERE run_id IN ({in}) GROUP BY run_id, ` + "`key`",
 		SQLMaxHistStepByRunKey:   `SELECT run_id, ` + "`key`" + `, MAX(step) FROM history_histograms WHERE run_id IN ({in}) GROUP BY run_id, ` + "`key`",
+		SQLCountScalarsByKey:     `SELECT COUNT(*) FROM history_scalars WHERE run_id = ? AND ` + "`key`" + ` = ?%s`,
+		SQLCountScalarsOnAxis: `SELECT COUNT(*) FROM history_scalars s JOIN history_scalars a
+			ON a.run_id = s.run_id AND a.step = s.step AND a.` + "`key`" + ` = ?
+			WHERE s.run_id = ? AND s.` + "`key`" + ` = ? AND s.step >= ? AND s.step <= ?`,
+		SQLSelectScalarsOnAxis: `SELECT a.value, s.value, s.step FROM history_scalars s JOIN history_scalars a
+			ON a.run_id = s.run_id AND a.step = s.step AND a.` + "`key`" + ` = ?
+			WHERE s.run_id = ? AND s.` + "`key`" + ` = ? AND s.step >= ? AND s.step <= ?
+			ORDER BY s.step`,
 
 		SQLSelectDeletedRun: `SELECT id FROM runs WHERE deleted_at IS NOT NULL LIMIT 1`,
 		// Agent: 按 id 排序取前 N 个软删 run。N 为暂缓中的 run 数加 1，保证至少有一个不在暂缓里的候选。

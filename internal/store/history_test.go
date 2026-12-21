@@ -246,6 +246,163 @@ func TestHistoryPlainStepWithoutUnderscore(t *testing.T) {
 	}
 }
 
+// TestDownsampleSamplesRealScalarRows 超过 maxPoints 时只抽样真实行，不返回平均后的 s/v。
+// TestDownsampleSamplesRealScalarRows samples real rows beyond maxPoints instead of averaging s/v.
+func TestDownsampleSamplesRealScalarRows(t *testing.T) {
+	db := setupTestDB(t)
+	run, err := db.UpsertRun(UpsertRunParams{Entity: "local", Project: "history-sample", Name: "run1"})
+	if err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+	batch := make([]struct {
+		Step int
+		Data json.RawMessage
+	}, 10)
+	for i := 0; i < 10; i++ {
+		batch[i] = struct {
+			Step int
+			Data json.RawMessage
+		}{Step: i, Data: mustJSON(t, map[string]any{"train/loss": float64(i * 10)})}
+	}
+	if err := db.InsertHistoryBatch(run.ID, batch); err != nil {
+		t.Fatalf("InsertHistoryBatch: %v", err)
+	}
+	db.Flush()
+
+	var points []ScalarPoint
+	err = db.StreamHistoryScalars(run.ID, 3, []string{"train/loss"}, nil, nil, func(p ScalarPoint) error {
+		points = append(points, p)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamHistoryScalars: %v", err)
+	}
+	if len(points) != 3 {
+		t.Fatalf("sample points=%v want 3", points)
+	}
+	wantSteps := []float64{0, 5, 9}
+	wantValues := []float64{0, 50, 90}
+	for i, p := range points {
+		if p.Step != wantSteps[i] || p.Value != wantValues[i] {
+			t.Fatalf("point[%d]=%+v want step=%v value=%v", i, p, wantSteps[i], wantValues[i])
+		}
+		if p.Index != int(p.Step) {
+			t.Fatalf("point[%d] index=%d want internal step %v", i, p.Index, p.Step)
+		}
+		if p.Min != nil || p.Max != nil {
+			t.Fatalf("point[%d] should not carry bucket min/max: %+v", i, p)
+		}
+	}
+}
+
+func TestSampleProfileAlignsDifferentRunLengths(t *testing.T) {
+	profile := newSampleProfile(11895, 1000)
+	if profile == nil {
+		t.Fatal("profile should be enabled above maxPoints")
+	}
+	wantStrides := []int{2, 4, 8, 72}
+	for i, want := range wantStrides {
+		if profile.bands[i].stride != want {
+			t.Fatalf("band[%d] stride=%d want %d", i, profile.bands[i].stride, want)
+		}
+	}
+
+	keep := func(maxStep int) map[float64]bool {
+		cursor := profile.cursor()
+		out := map[float64]bool{}
+		for x := 0.0; x <= float64(maxStep); x++ {
+			if cursor.keep(x) {
+				out[x] = true
+			}
+		}
+		return out
+	}
+	short, long := keep(2500), keep(11895)
+	if len(short) > 1000 || len(long) > 1000 {
+		t.Fatalf("points exceed maxPoints: short=%d long=%d", len(short), len(long))
+	}
+	for x := range short {
+		if !long[x] {
+			t.Fatalf("step %v kept by the short run but dropped by the long run", x)
+		}
+	}
+}
+
+func TestSampleProfileDisabledWithinCap(t *testing.T) {
+	if newSampleProfile(500, 1000) != nil {
+		t.Fatal("a chart within maxPoints must not be sampled")
+	}
+	if newSampleProfile(11895, 0) != nil {
+		t.Fatal("maxPoints=0 must not be sampled")
+	}
+}
+
+func TestStreamHistoryScalarsSampledUsesBands(t *testing.T) {
+	db := setupTestDB(t)
+	run, err := db.UpsertRun(UpsertRunParams{Entity: "local", Project: "history-bands", Name: "run1"})
+	if err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+	batch := make([]struct {
+		Step int
+		Data json.RawMessage
+	}, 10)
+	for i := range batch {
+		batch[i] = struct {
+			Step int
+			Data json.RawMessage
+		}{Step: i, Data: mustJSON(t, map[string]any{"loss": float64(i)})}
+	}
+	if err := db.InsertHistoryBatch(run.ID, batch); err != nil {
+		t.Fatalf("InsertHistoryBatch: %v", err)
+	}
+	db.Flush()
+
+	var points []ScalarPoint
+	err = db.StreamHistoryScalarsSampled(run.ID, 1000, 11895, []string{"loss"}, nil, nil, func(p ScalarPoint) error {
+		points = append(points, p)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamHistoryScalarsSampled: %v", err)
+	}
+	want := []float64{0, 2, 4, 6, 8, 9}
+	if len(points) != len(want) {
+		t.Fatalf("points=%v want steps %v", points, want)
+	}
+	for i, step := range want {
+		if points[i].Step != step {
+			t.Fatalf("point[%d] step=%v want %v", i, points[i].Step, step)
+		}
+	}
+}
+
+func TestStreamHistoryScalarsSampledUsesAxisX(t *testing.T) {
+	db := setupTestDB(t)
+	rows := make([]map[string]any, 0, 6)
+	for step := 0; step < 6; step++ {
+		rows = append(rows, map[string]any{
+			"_step":             float64(step),
+			"train/loss":        float64(step + 1),
+			"train/global_step": float64((step + 1) * 5),
+		})
+	}
+	run := insertAxisRun(t, db, "axis-bands", hfMetricConfig(t), rows)
+
+	var points []ScalarPoint
+	err := db.StreamHistoryScalarsSampled(run.ID, 8, 12000, []string{"train/loss"}, nil, nil, func(p ScalarPoint) error {
+		points = append(points, p)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamHistoryScalarsSampled: %v", err)
+	}
+	// band 预算 4、宽 1000 → stride 250；x=5 开 bucket，最后一行 x=30 补发。
+	if len(points) != 2 || points[0].Step != 5 || points[1].Step != 30 {
+		t.Fatalf("axis bands points=%v", points)
+	}
+}
+
 func mustJSON(t *testing.T, v map[string]any) json.RawMessage {
 	t.Helper()
 	data, err := json.Marshal(v)

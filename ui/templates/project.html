@@ -1462,6 +1462,7 @@
 
         function historyURL(rid, keysParam) {
             let url = `/api/runs/${rid}/history?maxPoints=${MAX_CHART_POINTS}&keys=${keysParam}`;
+            if (maxHistoryLineCount > 0) url += `&sampleMaxStep=${maxHistoryLineCount}`;
             if (chartSettings.xMin !== '') url += `&xMin=${encodeURIComponent(chartSettings.xMin)}`;
             if (chartSettings.xMax !== '') url += `&xMax=${encodeURIComponent(chartSettings.xMax)}`;
             return url;

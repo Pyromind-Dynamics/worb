@@ -25,6 +25,9 @@ type Client interface {
 	// SignedURL 生成限时下载地址，不写入数据库。
 	// SignedURL returns a time-limited download URL and does not store it.
 	SignedURL(ctx context.Context, key string, ttl time.Duration) (string, error)
+	// SignedURLAttachment 同 SignedURL，并让对象存储把响应标成附件、带上给定文件名。
+	// SignedURLAttachment is SignedURL plus a response Content-Disposition, so the browser saves the object instead of rendering it.
+	SignedURLAttachment(ctx context.Context, key, contentDisposition string, ttl time.Duration) (string, error)
 }
 
 // Config 是启动时从 secrets 文件读出的对象存储参数。

@@ -138,6 +138,49 @@ func TestSignedURLReturnsGetAddress(t *testing.T) {
 	}
 }
 
+// TestSignedURLAttachmentSignsDisposition 确认附件头写进签名查询串，普通签名不带该参数。
+// TestSignedURLAttachmentSignsDisposition checks the disposition lands in the signed query and plain signing omits it.
+func TestSignedURLAttachmentSignsDisposition(t *testing.T) {
+	cfg := Config{
+		Endpoint:    "https://oss-cn-shanghai-internal.aliyuncs.com",
+		EndpointPub: "http://oss-pub.example.test",
+		Region:      "cn-shanghai",
+		Bucket:      "bkt",
+		AccessKey:   "ak",
+		SecretKey:   "sk",
+	}
+	opts, err := s3ClientOptions(cfg, cfg.EndpointPub, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := &s3API{bucket: cfg.Bucket, presign: s3.NewPresignClient(s3.New(opts))}
+
+	const disposition = `attachment; filename="trainer_config.yaml"`
+	raw, err := api.SignedURLAttachment(context.Background(), "k", disposition, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := u.Query().Get("response-content-disposition"); got != disposition {
+		t.Fatalf("signed query disposition %q, want %q", got, disposition)
+	}
+
+	plain, err := api.SignedURL(context.Background(), "k", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pu, err := url.Parse(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pu.Query().Has("response-content-disposition") {
+		t.Fatalf("plain signed URL must not carry response-content-disposition: %q", plain)
+	}
+}
+
 type captureHTTP struct {
 	url *url.URL
 }

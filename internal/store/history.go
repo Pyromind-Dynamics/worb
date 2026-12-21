@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 )
 
 func (db *DB) InsertHistory(runID string, step int, data json.RawMessage) error {
@@ -271,8 +272,12 @@ func (db *DB) flushLogs(runID string, logs []logItem) error {
 	return nil
 }
 
-// GetHistoryKeys 返回这个 run 的指标名。define_metric 标成 hidden 的名字不返回。
-// GetHistoryKeys returns a run's metric names. Names marked hidden by define_metric are omitted.
+// GetHistoryKeys 返回这个 run 要画成图表的指标名。define_metric 标成 hidden 的名字不返回，
+// 被 define_metric 用作自定义横轴的名字也不返回：它们自己的图只是横轴随内部 step 的变化。
+// 两类数据都还在库里，显式按名字查询仍然拿得到。
+// GetHistoryKeys returns the metric names to draw as charts. Names marked hidden by define_metric
+// are omitted, and so are metrics used as a custom x-axis: their own chart is just the axis plotted
+// against the internal step. Both remain queryable by explicit name.
 func (db *DB) GetHistoryKeys(runID string) ([]string, error) {
 	rows, err := db.Query(db.SQL(SQLSelectRunKeys), runID)
 	if err != nil {
@@ -299,9 +304,17 @@ func (db *DB) GetHistoryKeys(runID string) ([]string, error) {
 	if rules.empty() {
 		return keys, nil
 	}
+	// Agent: 横轴指标同样只从图表列表里拿掉，库里仍保留，别的曲线和 Max Step 还要用它。
+	axes := map[string]struct{}{}
+	for _, name := range axisNames(rules) {
+		axes[name] = struct{}{}
+	}
 	visible := keys[:0]
 	for _, key := range keys {
 		if rules.hidden(key) {
+			continue
+		}
+		if _, isAxis := axes[key]; isAxis {
 			continue
 		}
 		visible = append(visible, key)
@@ -405,49 +418,191 @@ type ScalarPoint struct {
 // StreamHistoryScalars 按 run 流出标量。有 define_metric 时，自定义横轴的 s 换成横轴指标的值。
 // StreamHistoryScalars streams scalars for one run. With define_metric, a custom axis replaces s with that metric's value.
 func (db *DB) StreamHistoryScalars(runID string, maxPoints int, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
+	return db.streamHistoryScalars(runID, maxPoints, nil, filterKeys, xMin, xMax, emit)
+}
+
+// StreamHistoryScalarsSampled 用图表级最大 step 生成所有 run 共用的分 band 规则。
+// sampleMaxStep 为 0 或未超过 maxPoints 时退回逐 key 抽样。
+// StreamHistoryScalarsSampled builds a banded sampler shared by every run in a chart.
+// A zero sampleMaxStep, or one within maxPoints, falls back to per-key sampling.
+func (db *DB) StreamHistoryScalarsSampled(runID string, maxPoints int, sampleMaxStep float64, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
+	return db.streamHistoryScalars(runID, maxPoints, newSampleProfile(sampleMaxStep, maxPoints), filterKeys, xMin, xMax, emit)
+}
+
+func (db *DB) streamHistoryScalars(runID string, maxPoints int, profile *sampleProfile, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
 	if len(filterKeys) == 0 {
 		return nil
 	}
-	// Agent: 没有 m 的 run 继续用内部 step，不改原来的过滤和分桶。
+	// Agent: 老库可能没有 run_steps，读图表前补一次；忙时沿用下面的实时查询。
+	if err := db.ensureRunSteps(runID); err != nil && !isSQLiteBusy(err) {
+		return err
+	}
+	// Agent: 没有 m 的 run 继续用内部 step；超过 maxPoints 时按 key 抽样真实行。
 	rules, err := db.metricRulesForRun(runID)
 	if err != nil {
 		return err
 	}
 	if rules.empty() {
-		return db.streamHistoryScalarsStored(runID, maxPoints, filterKeys, xMin, xMax, emit)
+		return db.streamHistoryScalarsStored(runID, maxPoints, profile, filterKeys, xMin, xMax, emit)
 	}
-	return db.streamHistoryScalarsAxis(runID, rules, maxPoints, filterKeys, xMin, xMax, emit)
+	return db.streamHistoryScalarsAxis(runID, rules, maxPoints, profile, filterKeys, xMin, xMax, emit)
 }
 
-// streamHistoryScalarsStored 按库里的 x_step/step 流出标量。
-// streamHistoryScalarsStored streams scalars using the stored x_step/step.
-func (db *DB) streamHistoryScalarsStored(runID string, maxPoints int, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
-
-	needsBucket := false
-	bucketSize := 1
-	if maxPoints > 0 {
-		totalRows, err := db.countRunSteps(runID, xMin, xMax)
-		if err != nil {
-			return err
-		}
-		if totalRows > maxPoints {
-			needsBucket = true
-			bucketSize = totalRows / maxPoints
-			if bucketSize == 0 {
-				bucketSize = 1
-			}
-		}
-	}
-
+// streamHistoryScalarsStored 按库里的 x_step/step 流出标量；超过 maxPoints 时等距抽样真实行。
+// streamHistoryScalarsStored streams stored scalars; beyond maxPoints it samples real rows evenly.
+func (db *DB) streamHistoryScalarsStored(runID string, maxPoints int, profile *sampleProfile, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
 	for _, key := range filterKeys {
-		if err := db.streamKeyScalars(runID, key, needsBucket, bucketSize, xMin, xMax, emit); err != nil {
+		if err := db.streamKeyScalars(runID, key, maxPoints, profile, xMin, xMax, emit); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (db *DB) streamKeyScalars(runID, key string, needsBucket bool, bucketSize int, xMin, xMax *float64, emit func(ScalarPoint) error) error {
+// sampleStride 返回抽样步长：保留首尾行时，输出行数不超过 maxPoints。
+// sampleStride returns the stride that keeps first and last rows within maxPoints.
+func sampleStride(total, maxPoints int) int {
+	if maxPoints <= 0 || total <= maxPoints {
+		return 1
+	}
+	if maxPoints == 1 {
+		return total
+	}
+	stride := (total - 1 + maxPoints - 2) / (maxPoints - 1)
+	if stride < 1 {
+		stride = 1
+	}
+	return stride
+}
+
+// samplePoint 决定第 index 行是否输出：首行、末行和等距的中间行。
+// samplePoint reports whether row index is emitted: first, last, and evenly spaced middle rows.
+func samplePoint(index, total, stride int) bool {
+	if stride <= 1 {
+		return true
+	}
+	return index == 0 || index == total-1 || index%stride == 0
+}
+
+// 分 band 抽样的边界：前三段固定宽度，第四段覆盖 3000 以上，按图表最大 step 展开。
+const (
+	sampleBandWidth = 1000.0
+	sampleTailStart = 3000.0
+)
+
+// sampleBand 是一段横坐标及其抽样步长。同一段的步长在所有 run 间共享。
+// sampleBand is one x range and its stride. Every run in the chart shares the stride.
+type sampleBand struct {
+	start  float64
+	stride int
+}
+
+// sampleProfile 是按显示横坐标划分的抽样规则。规则只依赖 x，不依赖某个 run 的总行数。
+// sampleProfile is a sampler keyed by displayed x. The decision depends on x, not on a run's row count.
+type sampleProfile struct {
+	bands []sampleBand
+}
+
+// newSampleProfile 把最大 step 分成 0-1000、1000-2000、2000-3000、3000+ 四段，
+// 预算按 50%/25%/12.5%/12.5% 分配。图表整体没有超过 maxPoints 时不抽样。
+// newSampleProfile splits the max step into 0-1000, 1000-2000, 2000-3000 and 3000+,
+// with a 50%/25%/12.5%/12.5% budget. A chart within maxPoints is not sampled.
+func newSampleProfile(maxStep float64, maxPoints int) *sampleProfile {
+	// 预算小于 8 时四段分不到各 1 个点，退回逐 key 抽样。
+	if maxPoints < 8 || maxStep <= float64(maxPoints) {
+		return nil
+	}
+	budgets := []int{
+		maxPoints / 2,
+		maxPoints / 4,
+		maxPoints / 8,
+	}
+	budgets = append(budgets, maxPoints-budgets[0]-budgets[1]-budgets[2])
+	tailWidth := maxStep - sampleTailStart
+	if tailWidth < sampleBandWidth {
+		tailWidth = sampleBandWidth
+	}
+	return &sampleProfile{bands: []sampleBand{
+		{start: 0, stride: bandStride(sampleBandWidth, budgets[0])},
+		{start: sampleBandWidth, stride: bandStride(sampleBandWidth, budgets[1])},
+		{start: sampleBandWidth * 2, stride: bandStride(sampleBandWidth, budgets[2])},
+		{start: sampleTailStart, stride: bandStride(tailWidth, budgets[3])},
+	}}
+}
+
+// bandStride 返回一段内每个 bucket 的宽度；预算为 0 时返回 0，表示这一段不输出点。
+// bandStride returns the bucket width for one band. A zero budget returns 0, meaning no points.
+func bandStride(width float64, budget int) int {
+	if budget <= 0 {
+		return 0
+	}
+	stride := int(math.Ceil(width / float64(budget)))
+	if stride < 1 {
+		return 1
+	}
+	return stride
+}
+
+// sampleCursor 是一条曲线上的 bucket 状态，保证每个 bucket 只输出第一条真实行。
+// sampleCursor tracks one series so each bucket emits its first real row.
+type sampleCursor struct {
+	profile *sampleProfile
+	band    int
+	bucket  int64
+	active  bool
+}
+
+// cursor 为一条曲线创建独立状态；profile 为空时不做抽样。
+// cursor creates per-series state. A nil profile means no sampling.
+func (p *sampleProfile) cursor() *sampleCursor {
+	if p == nil {
+		return nil
+	}
+	return &sampleCursor{profile: p, band: -1}
+}
+
+// keep 判断这一行所在 bucket 是否还没输出过。x 非单调时应答可能回退，但不影响正常轴。
+// keep reports whether this row's bucket has not been emitted yet.
+func (c *sampleCursor) keep(x float64) bool {
+	if c == nil || c.profile == nil {
+		return true
+	}
+	if math.IsNaN(x) {
+		return false
+	}
+	band := c.profile.bandFor(x)
+	if band < 0 {
+		return true
+	}
+	b := c.profile.bands[band]
+	if b.stride <= 0 {
+		return false
+	}
+	bucket := int64(math.Floor((x - b.start) / float64(b.stride)))
+	if !c.active || c.band != band || c.bucket != bucket {
+		c.active = true
+		c.band = band
+		c.bucket = bucket
+		return true
+	}
+	return false
+}
+
+// bandFor 返回 x 所属的段。负数按第一段处理，超过 3000 的都在最后一段。
+// bandFor returns the band for x. Negative values use the first band; everything above 3000 uses the tail.
+func (p *sampleProfile) bandFor(x float64) int {
+	if x < 0 {
+		return 0
+	}
+	for i := len(p.bands) - 1; i >= 0; i-- {
+		if x >= p.bands[i].start {
+			return i
+		}
+	}
+	return 0
+}
+
+func (db *DB) streamKeyScalars(runID, key string, maxPoints int, profile *sampleProfile, xMin, xMax *float64, emit func(ScalarPoint) error) error {
 	args := []interface{}{runID, key}
 	stepFilter := ""
 	if xMin != nil {
@@ -459,54 +614,62 @@ func (db *DB) streamKeyScalars(runID, key string, needsBucket bool, bucketSize i
 		args = append(args, int(*xMax))
 	}
 
-	if !needsBucket {
-		// Agent: 按编号取语句，再填入 step 过滤。
-		query := fmt.Sprintf(db.SQL(SQLSelectScalarsByKey), stepFilter)
-		rows, err := db.Query(query, args...)
-		if err != nil {
+	cursor := profile.cursor()
+	total := 0
+	stride := 1
+	if cursor == nil && maxPoints > 0 {
+		if err := db.QueryRow(fmt.Sprintf(db.SQL(SQLCountScalarsByKey), stepFilter), args...).Scan(&total); err != nil {
 			return err
 		}
-		defer rows.Close()
-
-		for rows.Next() {
-			var x, value float64
-			var step int
-			if err := rows.Scan(&x, &value, &step); err != nil {
-				return err
-			}
-			if err := emit(ScalarPoint{Key: key, Step: x, Value: value, Index: step}); err != nil {
-				return err
-			}
-		}
-		return rows.Err()
+		stride = sampleStride(total, maxPoints)
 	}
 
-	// Agent: 分桶大小写入 DIV/除法模板。
-	query := fmt.Sprintf(db.SQLScalarsBucket(bucketSize), stepFilter)
+	// Agent: 按编号取语句，再填入 step 过滤；抽样只跳读，返回的 s/v/i 都是库里的原始行。
+	query := fmt.Sprintf(db.SQL(SQLSelectScalarsByKey), stepFilter)
 	rows, err := db.Query(query, args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 
+	index := 0
+	var pending *ScalarPoint
 	for rows.Next() {
-		var x, avg, mn, mx float64
-		if err := rows.Scan(&x, &avg, &mn, &mx); err != nil {
+		var x, value float64
+		var step int
+		if err := rows.Scan(&x, &value, &step); err != nil {
 			return err
 		}
-		mnCopy, mxCopy := mn, mx
-		if err := emit(ScalarPoint{Key: key, Step: x, Value: avg, Min: &mnCopy, Max: &mxCopy, Index: int(x)}); err != nil {
-			return err
+		point := ScalarPoint{Key: key, Step: x, Value: value, Index: step}
+		if cursor != nil {
+			// Agent: 每个 bucket 只留第一条真实行；最后一条即使被抽掉也补发，保证曲线有终点。
+			if cursor.keep(x) {
+				if err := emit(point); err != nil {
+					return err
+				}
+				pending = nil
+			} else {
+				pending = &point
+			}
+		} else if samplePoint(index, total, stride) {
+			if err := emit(point); err != nil {
+				return err
+			}
 		}
+		index++
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if pending != nil {
+		return emit(*pending)
+	}
+	return nil
 }
 
 // streamHistoryScalarsAxis 对命中自定义横轴的指标替换 s，其余指标仍走原来的内部 step。
 // streamHistoryScalarsAxis replaces s for metrics that use a custom axis. Other metrics keep the internal step.
-func (db *DB) streamHistoryScalarsAxis(runID string, rules metricRules, maxPoints int, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
-	var plainBucketReady bool
-	var plainBucket boolBucket
+func (db *DB) streamHistoryScalarsAxis(runID string, rules metricRules, maxPoints int, profile *sampleProfile, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
 	boundsCache := map[string]axisStepBounds{}
 	for _, key := range filterKeys {
 		// Agent: hidden 的指标不进入三个画图接口。
@@ -515,15 +678,7 @@ func (db *DB) streamHistoryScalarsAxis(runID string, rules metricRules, maxPoint
 		}
 		axis, custom := rules.stepMetric(key)
 		if !custom {
-			if !plainBucketReady {
-				var err error
-				plainBucket, err = db.scalarBucket(runID, maxPoints, xMin, xMax)
-				if err != nil {
-					return err
-				}
-				plainBucketReady = true
-			}
-			if err := db.streamKeyScalars(runID, key, plainBucket.needs, plainBucket.size, xMin, xMax, emit); err != nil {
+			if err := db.streamKeyScalars(runID, key, maxPoints, profile, xMin, xMax, emit); err != nil {
 				return err
 			}
 			continue
@@ -540,96 +695,69 @@ func (db *DB) streamHistoryScalarsAxis(runID string, rules metricRules, maxPoint
 		if !bounds.ok {
 			continue
 		}
-		lo := float64(bounds.lo)
-		hi := float64(bounds.hi)
-		bucket, err := db.scalarBucket(runID, maxPoints, &lo, &hi)
-		if err != nil {
-			return err
-		}
-		if err := db.streamKeyOnAxis(runID, key, axis, bucket, bounds, xMin, xMax, emit); err != nil {
+		if err := db.streamKeyOnAxis(runID, key, axis, bounds, maxPoints, profile, xMin, xMax, emit); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// boolBucket 是一次查询要不要分桶，以及桶的大小。
-// boolBucket says whether a query downsamples and how wide each bucket is.
-type boolBucket struct {
-	needs bool
-	size  int
-}
-
-// scalarBucket 按内部 step 的个数决定分桶，和原来的 maxPoints 规则相同。
-// scalarBucket chooses buckets from the internal step count, using the existing maxPoints rule.
-func (db *DB) scalarBucket(runID string, maxPoints int, xMin, xMax *float64) (boolBucket, error) {
-	bucket := boolBucket{size: 1}
-	if maxPoints <= 0 {
-		return bucket, nil
-	}
-	totalRows, err := db.countRunSteps(runID, xMin, xMax)
-	if err != nil {
-		return boolBucket{}, err
-	}
-	if totalRows > maxPoints {
-		bucket.needs = true
-		bucket.size = totalRows / maxPoints
-		if bucket.size == 0 {
-			bucket.size = 1
-		}
-	}
-	return bucket, nil
-}
-
-// streamKeyOnAxis 用横轴指标在同一内部 step 上的值作为 s。没有横轴值的点不返回。
-// streamKeyOnAxis uses the axis metric at the same internal step as s. Points with no axis value are omitted.
-func (db *DB) streamKeyOnAxis(runID, key, axis string, bucket boolBucket, bounds axisStepBounds, xMin, xMax *float64, emit func(ScalarPoint) error) error {
-	if !bucket.needs {
-		values, err := db.loadAxisValues(runID, axis, bounds)
-		if err != nil {
+// streamKeyOnAxis 用横轴指标在同一内部 step 上的值作为 s；超过 maxPoints 时等距抽样真实行。
+// streamKeyOnAxis uses the axis metric at the same internal step as s; beyond maxPoints it samples real rows evenly.
+func (db *DB) streamKeyOnAxis(runID, key, axis string, bounds axisStepBounds, maxPoints int, profile *sampleProfile, xMin, xMax *float64, emit func(ScalarPoint) error) error {
+	args := []interface{}{axis, runID, key, bounds.lo, bounds.hi}
+	cursor := profile.cursor()
+	total := 0
+	stride := 1
+	if cursor == nil && maxPoints > 0 {
+		if err := db.QueryRow(db.SQL(SQLCountScalarsOnAxis), args...).Scan(&total); err != nil {
 			return err
 		}
-		lo := float64(bounds.lo)
-		hi := float64(bounds.hi)
-		return db.streamKeyScalars(runID, key, false, 1, &lo, &hi, func(p ScalarPoint) error {
-			axisValue, ok := values[p.Index]
-			// Agent: 这一行没有横轴值，或者值不在页面传来的闭区间里，就不返回。
-			if !ok || !keepAxisValue(axisValue, xMin, xMax) {
-				return nil
-			}
-			p.Step = axisValue
-			return emit(p)
-		})
+		stride = sampleStride(total, maxPoints)
 	}
-	axisBuckets, err := db.loadAxisBuckets(runID, axis, bucket.size, bounds)
-	if err != nil {
-		return err
-	}
-	args := []interface{}{runID, key, bounds.lo, bounds.hi}
-	filter := " AND step >= ? AND step <= ?"
-	query := fmt.Sprintf(db.SQLScalarsBucketID(bucket.size), filter)
-	rows, err := db.Query(query, args...)
+
+	rows, err := db.Query(db.SQL(SQLSelectScalarsOnAxis), args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+
+	index := 0
+	var pending *ScalarPoint
 	for rows.Next() {
-		var id int
-		var avg, mn, mx float64
-		if err := rows.Scan(&id, &avg, &mn, &mx); err != nil {
+		var axisValue, value float64
+		var step int
+		if err := rows.Scan(&axisValue, &value, &step); err != nil {
 			return err
 		}
-		axisAvg, ok := axisBuckets[id]
-		if !ok || !keepAxisValue(axisAvg.avg, xMin, xMax) {
+		point := ScalarPoint{Key: key, Step: axisValue, Value: value, Index: step}
+		keep := false
+		if cursor != nil {
+			keep = cursor.keep(axisValue)
+		} else {
+			keep = samplePoint(index, total, stride)
+		}
+		index++
+		// Agent: 这一行没有横轴值，或者值不在页面传来的闭区间里，就不返回。
+		if !keepAxisValue(axisValue, xMin, xMax) {
 			continue
 		}
-		mnCopy, mxCopy := mn, mx
-		point := ScalarPoint{Key: key, Step: axisAvg.avg, Value: avg, Min: &mnCopy, Max: &mxCopy, Index: id * bucket.size}
-		if err := emit(point); err != nil {
-			return err
+		if keep {
+			if err := emit(point); err != nil {
+				return err
+			}
+			pending = nil
+		} else {
+			pending = &point
 		}
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if pending != nil {
+		return emit(*pending)
+	}
+	return nil
 }
 
 type ProjectScalarPoint struct {

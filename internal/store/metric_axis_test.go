@@ -43,6 +43,36 @@ func TestParseMetricRulesIgnoresMissingConfig(t *testing.T) {
 	}
 }
 
+func TestGetHistoryKeysOmitsGlobAxisMetric(t *testing.T) {
+	db := setupTestDB(t)
+	run := insertAxisRun(t, db, "axis-glob-keys", metricConfig(t, []any{
+		map[string]any{"2": "eval/*", "4": "eval/step"},
+	}), []map[string]any{
+		{"_step": 0.0, "eval/step": 100.0, "eval/loss": 1.2},
+		{"_step": 1.0, "eval/step": 200.0, "eval/loss": 0.9},
+	})
+
+	keys, err := db.GetHistoryKeys(run.ID)
+	if err != nil {
+		t.Fatalf("GetHistoryKeys: %v", err)
+	}
+	if containsKey(keys, "eval/step") {
+		t.Fatalf("glob axis key returned as a chart: %v", keys)
+	}
+	if !containsKey(keys, "eval/loss") {
+		t.Fatalf("visible key missing: %v", keys)
+	}
+
+	// Agent: 横轴指标仍可按名字显式读取。通配把 eval/step 也匹配成自己的横轴，所以 s 与 v 相同。
+	points := collectScalars(t, db, run.ID, 0, []string{"eval/step"}, nil, nil)["eval/step"]
+	if len(points) != 2 || points[0].Step != 100 || points[1].Step != 200 {
+		t.Fatalf("axis points=%v", points)
+	}
+	if points[0].Value != 100 || points[1].Value != 200 {
+		t.Fatalf("axis values=%v", points)
+	}
+}
+
 func TestDefineMetricAxisReplacesChartStep(t *testing.T) {
 	db := setupTestDB(t)
 	run := insertAxisRun(t, db, "axis-replace", hfMetricConfig(t), []map[string]any{
@@ -58,8 +88,12 @@ func TestDefineMetricAxisReplacesChartStep(t *testing.T) {
 	if containsKey(keys, "train/hidden_probe") {
 		t.Fatalf("hidden key returned: %v", keys)
 	}
-	if !containsKey(keys, "train/loss") || !containsKey(keys, "train/global_step") {
-		t.Fatalf("visible keys missing: %v", keys)
+	if !containsKey(keys, "train/loss") {
+		t.Fatalf("visible key missing: %v", keys)
+	}
+	// Agent: 横轴指标不进图表列表，但下面的显式查询仍能读到它的值。
+	if containsKey(keys, "train/global_step") {
+		t.Fatalf("axis key returned as a chart: %v", keys)
 	}
 
 	points := collectScalars(t, db, run.ID, 0, []string{"train/loss", "train/global_step", "train/hidden_probe"}, nil, nil)
@@ -102,7 +136,7 @@ func TestDefineMetricAxisZoomUsesDisplayRange(t *testing.T) {
 	}
 }
 
-func TestDefineMetricAxisBucketsByInternalStep(t *testing.T) {
+func TestDefineMetricAxisSamplesRealPoints(t *testing.T) {
 	db := setupTestDB(t)
 	rows := make([]map[string]any, 0, 6)
 	for step := 0; step < 6; step++ {
@@ -115,13 +149,17 @@ func TestDefineMetricAxisBucketsByInternalStep(t *testing.T) {
 	run := insertAxisRun(t, db, "axis-bucket", hfMetricConfig(t), rows)
 	loss := collectScalars(t, db, run.ID, 2, []string{"train/loss"}, nil, nil)["train/loss"]
 	if len(loss) != 2 {
-		t.Fatalf("bucket count=%d points=%v", len(loss), loss)
+		t.Fatalf("sample count=%d points=%v", len(loss), loss)
 	}
-	if loss[0].Step != 10 || loss[1].Step != 25 {
-		t.Fatalf("bucket s=%v want 10 and 25", []float64{loss[0].Step, loss[1].Step})
+	// Agent: 抽样返回首尾真实行，s 是横轴指标的值，不再取桶平均。
+	if loss[0].Step != 5 || loss[1].Step != 30 {
+		t.Fatalf("sample s=%v want 5 and 30", []float64{loss[0].Step, loss[1].Step})
 	}
-	if loss[0].Value != 2 || loss[1].Value != 5 {
-		t.Fatalf("bucket v=%v want 2 and 5", []float64{loss[0].Value, loss[1].Value})
+	if loss[0].Value != 1 || loss[1].Value != 6 {
+		t.Fatalf("sample v=%v want 1 and 6", []float64{loss[0].Value, loss[1].Value})
+	}
+	if loss[0].Index != 0 || loss[1].Index != 5 {
+		t.Fatalf("sample i=%v want 0 and 5", []int{loss[0].Index, loss[1].Index})
 	}
 }
 
