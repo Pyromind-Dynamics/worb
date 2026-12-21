@@ -821,7 +821,9 @@ func (s *Server) handleFileUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	if auth.RequestScoped(r.Context()) {
 		stored, err := s.store.GetStoredFile(token)
-		if err != nil || stored.Entity != auth.EntityFromContext(r.Context()) {
+		// Agent: 上传和下载必须用同一套归属规则（run → project），否则行上的冗余
+		// entity 一旦漂移，就会出现“能登记、不能写入/读取”。
+		if err != nil || !s.fileBelongsToEntity(stored, auth.EntityFromContext(r.Context())) {
 			http.Error(w, "file not found", http.StatusNotFound)
 			return
 		}
@@ -858,7 +860,7 @@ func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if auth.RequestScoped(r.Context()) && file.Entity != auth.EntityFromContext(r.Context()) {
+	if auth.RequestScoped(r.Context()) && !s.fileBelongsToEntity(file, auth.EntityFromContext(r.Context())) {
 		http.NotFound(w, r)
 		return
 	}
@@ -876,6 +878,24 @@ func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	http.NotFound(w, r)
+}
+
+// fileBelongsToEntity 判断文件是否属于 entity。
+// fileBelongsToEntity reports whether the file belongs to entity.
+// files.entity 只是登记时的冗余列：历史行可能为空，也可能来自旧的 entity 规则，
+// 而列表接口（apiGetFiles）用的是 run → project 的归属。下载必须与列表保持一致，
+// 否则会出现“列表能看到、点下载 404”。
+func (s *Server) fileBelongsToEntity(file *store.StoredFile, entity string) bool {
+	if file == nil {
+		return false
+	}
+	if run, err := s.store.GetRun(file.RunID); err == nil {
+		if project, err := s.store.GetProject(run.ProjectID); err == nil {
+			return project.Entity == entity
+		}
+	}
+	// run/project 已不存在时回退到行上的 entity，保持旧行为。
+	return file.Entity == entity
 }
 
 func (s *Server) apiGetFiles(w http.ResponseWriter, r *http.Request) {

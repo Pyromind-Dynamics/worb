@@ -137,18 +137,18 @@ error.
 
 When the secret is present, worb verifies
 the HS256 JWT, extracts `uid`, and scopes project/run queries to that entity.
-Tokens minted by the portal also carry an `env` claim, and the portal rejects a
-token minted for another environment. Tokens issued before the claim existed
-are still accepted until they expire. worb only enforces the claim when
-`WORB_TOKEN_ENVS` is set, so the common shared deployment (one worb serving
-prod/pre/pre2) needs no extra configuration. Set it to a comma-separated list
-to restrict which environments may use this worb.
+The portal does not bind login tokens to an environment: prod/pre/pre2 share
+the same `.pyromind.ai` `auth_token`, so one login works across them. worb
+still supports an optional `WORB_TOKEN_ENVS` allow-list, but it only applies
+to tokens that carry an `env` claim (legacy tokens minted before this change).
+New portal tokens carry no `env` claim and are accepted by any worb, so do not
+rely on `WORB_TOKEN_ENVS` for environment isolation.
 
 | Environment Variable | Required | Description |
 |----------------------|----------|-------------|
 | `PORTAL_JWT_ISSUER` | No | Optional expected `iss` claim |
 | `PORTAL_JWT_AUDIENCE` | No | Optional expected `aud` claim |
-| `WORB_TOKEN_ENVS` | No | Optional allow-list of token environments; unset disables the check |
+| `WORB_TOKEN_ENVS` | No | Optional allow-list for tokens that carry an `env` claim; unset disables the check, and tokens without the claim are always accepted |
 | `WORB_ALLOW_LEGACY_AUTH` | No | `true` permits running with neither portal JWT nor gRPC lookup (local only) |
 
 Without `/etc/secrets/web_secret_key`, worb still starts when
