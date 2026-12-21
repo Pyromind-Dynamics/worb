@@ -619,6 +619,13 @@ func (s *Server) apiGetHistory(w http.ResponseWriter, r *http.Request) {
 			xMax = &f
 		}
 	}
+	// Agent: 图表级最大 step 让所有 run 共用一套分 band 抽样；没有它时维持逐 key 抽样。
+	var sampleMaxStep float64
+	if v := r.URL.Query().Get("sampleMaxStep"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+			sampleMaxStep = f
+		}
+	}
 
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -627,7 +634,7 @@ func (s *Server) apiGetHistory(w http.ResponseWriter, r *http.Request) {
 	enc := json.NewEncoder(w)
 	n := 0
 
-	err := s.store.StreamHistoryScalars(runID, maxPoints, filterKeys, xMin, xMax, func(p store.ScalarPoint) error {
+	err := s.store.StreamHistoryScalarsSampled(runID, maxPoints, sampleMaxStep, filterKeys, xMin, xMax, func(p store.ScalarPoint) error {
 		if err := enc.Encode(p); err != nil {
 			return err
 		}
