@@ -246,6 +246,55 @@ func TestHistoryPlainStepWithoutUnderscore(t *testing.T) {
 	}
 }
 
+// TestDownsampleSamplesRealScalarRows 超过 maxPoints 时只抽样真实行，不返回平均后的 s/v。
+// TestDownsampleSamplesRealScalarRows samples real rows beyond maxPoints instead of averaging s/v.
+func TestDownsampleSamplesRealScalarRows(t *testing.T) {
+	db := setupTestDB(t)
+	run, err := db.UpsertRun(UpsertRunParams{Entity: "local", Project: "history-sample", Name: "run1"})
+	if err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+	batch := make([]struct {
+		Step int
+		Data json.RawMessage
+	}, 10)
+	for i := 0; i < 10; i++ {
+		batch[i] = struct {
+			Step int
+			Data json.RawMessage
+		}{Step: i, Data: mustJSON(t, map[string]any{"train/loss": float64(i * 10)})}
+	}
+	if err := db.InsertHistoryBatch(run.ID, batch); err != nil {
+		t.Fatalf("InsertHistoryBatch: %v", err)
+	}
+	db.Flush()
+
+	var points []ScalarPoint
+	err = db.StreamHistoryScalars(run.ID, 3, []string{"train/loss"}, nil, nil, func(p ScalarPoint) error {
+		points = append(points, p)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamHistoryScalars: %v", err)
+	}
+	if len(points) != 3 {
+		t.Fatalf("sample points=%v want 3", points)
+	}
+	wantSteps := []float64{0, 5, 9}
+	wantValues := []float64{0, 50, 90}
+	for i, p := range points {
+		if p.Step != wantSteps[i] || p.Value != wantValues[i] {
+			t.Fatalf("point[%d]=%+v want step=%v value=%v", i, p, wantSteps[i], wantValues[i])
+		}
+		if p.Index != int(p.Step) {
+			t.Fatalf("point[%d] index=%d want internal step %v", i, p.Index, p.Step)
+		}
+		if p.Min != nil || p.Max != nil {
+			t.Fatalf("point[%d] should not carry bucket min/max: %+v", i, p)
+		}
+	}
+}
+
 func mustJSON(t *testing.T, v map[string]any) json.RawMessage {
 	t.Helper()
 	data, err := json.Marshal(v)

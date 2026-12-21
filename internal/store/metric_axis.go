@@ -395,39 +395,6 @@ func fmtSprintfStep(query, filter string) string {
 	return strings.Replace(query, "%s", filter, 1)
 }
 
-// axisBucket 是一个分桶里横轴值的平均。
-// axisBucket is the average axis value inside one downsample bucket.
-type axisBucket struct {
-	avg float64
-}
-
-// loadAxisBuckets 用和曲线相同的 step 分组读横轴平均，每个请求对一条横轴只做一次。
-// loadAxisBuckets reads axis averages grouped by the same step buckets as the series, once per axis per request.
-func (db *DB) loadAxisBuckets(runID, axis string, bucketSize int, bounds axisStepBounds) (map[int]axisBucket, error) {
-	args := []interface{}{runID, axis}
-	filter := ""
-	if bounds.ok {
-		filter = " AND step >= ? AND step <= ?"
-		args = append(args, bounds.lo, bounds.hi)
-	}
-	query := fmtSprintfStep(db.SQLScalarsBucketID(bucketSize), filter)
-	rows, err := db.Query(query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int]axisBucket{}
-	for rows.Next() {
-		var id int
-		var avg, mn, mx float64
-		if err := rows.Scan(&id, &avg, &mn, &mx); err != nil {
-			return nil, err
-		}
-		out[id] = axisBucket{avg: avg}
-	}
-	return out, rows.Err()
-}
-
 // keepAxisValue 判断横轴值是否落在页面传来的闭区间里。
 // keepAxisValue reports whether an axis value lies in the closed range sent by the page.
 func keepAxisValue(value float64, xMin, xMax *float64) bool {

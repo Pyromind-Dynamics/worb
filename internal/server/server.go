@@ -866,15 +866,22 @@ func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	if file.LocalPath != "" {
 		if _, err := os.Stat(file.LocalPath); err == nil {
+			// Agent: 本地文件也按附件返回，浏览器一律下载而不是内联渲染；
+			// 本地文件名是 token，这里用登记时的原始文件名。
+			w.Header().Set("Content-Disposition", filecloud.AttachmentDisposition(file.Name, token))
 			http.ServeFile(w, r, file.LocalPath)
 			return
 		}
 	}
 	if file.ObjectKey != "" {
-		url, err := s.cloud.Sign(r.Context(), file.ObjectKey)
+		url, err := s.cloud.SignAttachment(r.Context(), file.ObjectKey, file.Name)
 		if err == nil && url != "" {
 			http.Redirect(w, r, url, http.StatusFound)
 			return
+		}
+		// Agent: 签名失败否则只剩 404，日志里必须留痕，否则线上无法区分“没对象”和“签不出地址”。
+		if err != nil {
+			log.Printf("sign download for %s failed: %v", token, err)
 		}
 	}
 	http.NotFound(w, r)

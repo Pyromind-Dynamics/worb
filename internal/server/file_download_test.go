@@ -1,8 +1,14 @@
 package server
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/sarna/worb/internal/store"
 )
 
@@ -76,5 +82,47 @@ func TestFileBelongsToEntityFallsBackWhenRunMissing(t *testing.T) {
 	}
 	if s.fileBelongsToEntity(file, "999") {
 		t.Fatal("other entity must be rejected")
+	}
+}
+
+// 本地文件必须按附件返回，并用登记时的原始文件名；否则浏览器会内联渲染，
+// 前端用隐藏 iframe 触发下载时就表现为“点了没反应”。
+func TestHandleFileDownloadServesLocalAsAttachment(t *testing.T) {
+	s, db := newDownloadTestServer(t)
+	run, err := db.UpsertRun(store.UpsertRunParams{Entity: "1000002036", Project: "demo", Name: "r1"})
+	if err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+
+	const fileID = "run-local"
+	const body = "learning_rate: 0.1\n"
+	if err := db.InsertPendingRunFile(fileID, run.ID, "trainer_config.yaml", "/files/upload/"+fileID, "1000002036"); err != nil {
+		t.Fatalf("InsertPendingRunFile: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "blob")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write local file: %v", err)
+	}
+	if ok, err := db.MarkFileLocal(fileID, path, int64(len(body))); err != nil || !ok {
+		t.Fatalf("MarkFileLocal ok=%v err=%v", ok, err)
+	}
+
+	router := chi.NewRouter()
+	router.Get("/files/upload/{token}", s.handleFileDownload)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/files/upload/"+fileID, nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d, body %q", rec.Code, rec.Body.String())
+	}
+	if got, want := rec.Header().Get("Content-Disposition"), "attachment; filename=trainer_config.yaml"; got != want {
+		t.Fatalf("Content-Disposition %q, want %q", got, want)
+	}
+	got, err := io.ReadAll(rec.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if string(got) != body {
+		t.Fatalf("body %q, want %q", got, body)
 	}
 }
