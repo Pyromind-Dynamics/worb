@@ -423,10 +423,50 @@ func (db *DB) StreamHistoryScalars(runID string, maxPoints int, filterKeys []str
 
 // StreamHistoryScalarsSampled 用图表级最大 step 生成所有 run 共用的分 band 规则。
 // sampleMaxStep 为 0 或未超过 maxPoints 时退回逐 key 抽样。
+// 当 xMin/xMax 把视图缩放到子区间时，以该区间起点重新套用同样分段，使框选范围按自己的总步数稀释。
 // StreamHistoryScalarsSampled builds a banded sampler shared by every run in a chart.
 // A zero sampleMaxStep, or one within maxPoints, falls back to per-key sampling.
+// When xMin/xMax zoom into a sub-range, the same bands restart from that range's own start.
 func (db *DB) StreamHistoryScalarsSampled(runID string, maxPoints int, sampleMaxStep float64, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
-	return db.streamHistoryScalars(runID, maxPoints, newSampleProfile(sampleMaxStep, maxPoints), filterKeys, xMin, xMax, emit)
+	return db.streamHistoryScalars(runID, maxPoints, sampleProfileForRange(sampleMaxStep, maxPoints, xMin, xMax), filterKeys, xMin, xMax, emit)
+}
+
+// sampleProfileForRange 为当前可见范围生成抽样规则：未缩放时从 0 起、按图表最大 step 分段；
+// 缩放到 [xMin, xMax] 时从 xMin 起、按区间宽度分段（单边缺省时另一端沿用整图边界）。
+// sampleProfileForRange builds the sampling profile for the visible range: the full chart starts
+// at 0 with the chart max step; a zoomed [xMin, xMax] restarts the bands at xMin with the range width.
+func sampleProfileForRange(maxStep float64, maxPoints int, xMin, xMax *float64) *sampleProfile {
+	profile := newSampleProfile(maxStep, maxPoints)
+	if profile == nil {
+		return nil
+	}
+	low, hasLow := finiteBound(xMin)
+	high, hasHigh := finiteBound(xMax)
+	if !hasLow && !hasHigh {
+		return profile
+	}
+	start := 0.0
+	if hasLow {
+		start = low
+	}
+	end := maxStep
+	if hasHigh {
+		end = high
+	}
+	span := end - start
+	if !(span > 0) {
+		return profile
+	}
+	return buildSampleProfile(span, maxPoints, start)
+}
+
+// finiteBound 返回有限的边界值；nil、NaN、Inf 视为未设置。
+// finiteBound reports a finite bound; nil, NaN and Inf are treated as unset.
+func finiteBound(p *float64) (float64, bool) {
+	if p == nil || math.IsNaN(*p) || math.IsInf(*p, 0) {
+		return 0, false
+	}
+	return *p, true
 }
 
 func (db *DB) streamHistoryScalars(runID string, maxPoints int, profile *sampleProfile, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
@@ -509,7 +549,17 @@ type sampleProfile struct {
 // with a 50%/25%/12.5%/12.5% budget. A chart within maxPoints is not sampled.
 func newSampleProfile(maxStep float64, maxPoints int) *sampleProfile {
 	// 预算小于 8 时四段分不到各 1 个点，退回逐 key 抽样。
-	if maxPoints < 8 || maxStep <= float64(maxPoints) {
+	if maxPoints < 8 || math.IsNaN(maxStep) || math.IsInf(maxStep, 0) || maxStep <= float64(maxPoints) {
+		return nil
+	}
+	return buildSampleProfile(maxStep, maxPoints, 0)
+}
+
+// buildSampleProfile 以 start 作为新的 0 起点，把 span 分成 0-1000、1000-2000、
+// 2000-3000、3000+ 四段，预算按 50%/25%/12.5%/12.5% 分配。
+// buildSampleProfile lays the four bands over span starting at start with the same budgets.
+func buildSampleProfile(span float64, maxPoints int, start float64) *sampleProfile {
+	if maxPoints < 8 || math.IsNaN(span) || math.IsInf(span, 0) || span <= 0 {
 		return nil
 	}
 	budgets := []int{
@@ -518,15 +568,15 @@ func newSampleProfile(maxStep float64, maxPoints int) *sampleProfile {
 		maxPoints / 8,
 	}
 	budgets = append(budgets, maxPoints-budgets[0]-budgets[1]-budgets[2])
-	tailWidth := maxStep - sampleTailStart
+	tailWidth := span - sampleTailStart
 	if tailWidth < sampleBandWidth {
 		tailWidth = sampleBandWidth
 	}
 	return &sampleProfile{bands: []sampleBand{
-		{start: 0, stride: bandStride(sampleBandWidth, budgets[0])},
-		{start: sampleBandWidth, stride: bandStride(sampleBandWidth, budgets[1])},
-		{start: sampleBandWidth * 2, stride: bandStride(sampleBandWidth, budgets[2])},
-		{start: sampleTailStart, stride: bandStride(tailWidth, budgets[3])},
+		{start: start, stride: bandStride(sampleBandWidth, budgets[0])},
+		{start: start + sampleBandWidth, stride: bandStride(sampleBandWidth, budgets[1])},
+		{start: start + sampleBandWidth*2, stride: bandStride(sampleBandWidth, budgets[2])},
+		{start: start + sampleTailStart, stride: bandStride(tailWidth, budgets[3])},
 	}}
 }
 
@@ -588,12 +638,9 @@ func (c *sampleCursor) keep(x float64) bool {
 	return false
 }
 
-// bandFor 返回 x 所属的段。负数按第一段处理，超过 3000 的都在最后一段。
-// bandFor returns the band for x. Negative values use the first band; everything above 3000 uses the tail.
+// bandFor 返回 x 所属的段。低于第一段起点的值按第一段处理，超过最后一段起点的都在最后一段。
+// bandFor returns the band for x. Values below the first band's start use the first band; everything above the last band start uses the tail.
 func (p *sampleProfile) bandFor(x float64) int {
-	if x < 0 {
-		return 0
-	}
 	for i := len(p.bands) - 1; i >= 0; i-- {
 		if x >= p.bands[i].start {
 			return i
@@ -605,13 +652,15 @@ func (p *sampleProfile) bandFor(x float64) int {
 func (db *DB) streamKeyScalars(runID, key string, maxPoints int, profile *sampleProfile, xMin, xMax *float64, emit func(ScalarPoint) error) error {
 	args := []interface{}{runID, key}
 	stepFilter := ""
-	if xMin != nil {
-		stepFilter += " AND step >= ?"
-		args = append(args, int(*xMin))
+	// step 是内部整型行号，COALESCE(x_step, step) 才是图表显示的横坐标。
+	// 先用 step 的取整范围走索引，再按显示横坐标精确过滤，避免小数边界多出窗口外的点。
+	if low, ok := finiteBound(xMin); ok {
+		stepFilter += " AND step >= ? AND COALESCE(x_step, step) >= ?"
+		args = append(args, int(math.Floor(low)), low)
 	}
-	if xMax != nil {
-		stepFilter += " AND step <= ?"
-		args = append(args, int(*xMax))
+	if high, ok := finiteBound(xMax); ok {
+		stepFilter += " AND step <= ? AND COALESCE(x_step, step) <= ?"
+		args = append(args, int(math.Ceil(high)), high)
 	}
 
 	cursor := profile.cursor()

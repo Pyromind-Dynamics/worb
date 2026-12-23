@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -610,19 +611,19 @@ func (s *Server) apiGetHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	var xMin, xMax *float64
 	if v := r.URL.Query().Get("xMin"); v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			xMin = &f
 		}
 	}
 	if v := r.URL.Query().Get("xMax"); v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			xMax = &f
 		}
 	}
 	// Agent: 图表级最大 step 让所有 run 共用一套分 band 抽样；没有它时维持逐 key 抽样。
 	var sampleMaxStep float64
 	if v := r.URL.Query().Get("sampleMaxStep"); v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 && !math.IsInf(f, 0) {
 			sampleMaxStep = f
 		}
 	}
