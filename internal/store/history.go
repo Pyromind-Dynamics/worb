@@ -421,20 +421,20 @@ func (db *DB) StreamHistoryScalars(runID string, maxPoints int, filterKeys []str
 	return db.streamHistoryScalars(runID, maxPoints, nil, filterKeys, xMin, xMax, emit)
 }
 
-// StreamHistoryScalarsSampled 用图表级最大 step 生成所有 run 共用的分 band 规则。
+// StreamHistoryScalarsSampled 根据图表总步数（最长线最大 step，或框选后的选区总步数）
+// 选定一套固定稀释步长，整张图所有 run 统一使用同一 stride，不按 x 位置切换比例。
 // sampleMaxStep 为 0 或未超过 maxPoints 时退回逐 key 抽样。
-// 当 xMin/xMax 把视图缩放到子区间时，以该区间起点重新套用同样分段，使框选范围按自己的总步数稀释。
-// StreamHistoryScalarsSampled builds a banded sampler shared by every run in a chart.
+// StreamHistoryScalarsSampled selects one fixed dilution stride from the visible total steps
+// and shares it across every run and every x in the chart.
 // A zero sampleMaxStep, or one within maxPoints, falls back to per-key sampling.
-// When xMin/xMax zoom into a sub-range, the same bands restart from that range's own start.
 func (db *DB) StreamHistoryScalarsSampled(runID string, maxPoints int, sampleMaxStep float64, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
 	return db.streamHistoryScalars(runID, maxPoints, sampleProfileForRange(sampleMaxStep, maxPoints, xMin, xMax), filterKeys, xMin, xMax, emit)
 }
 
-// sampleProfileForRange 为当前可见范围生成抽样规则：未缩放时从 0 起、按图表最大 step 分段；
-// 缩放到 [xMin, xMax] 时从 xMin 起、按区间宽度分段（单边缺省时另一端沿用整图边界）。
-// sampleProfileForRange builds the sampling profile for the visible range: the full chart starts
-// at 0 with the chart max step; a zoomed [xMin, xMax] restarts the bands at xMin with the range width.
+// sampleProfileForRange 为当前可见范围生成唯一一套采样规则：未缩放时总步数取图表最大 step、从 0 起；
+// 缩放到 [xMin, xMax] 时总步数取区间宽度、从 xMin 起（单边缺省时另一端沿用整图边界）。
+// sampleProfileForRange builds one sampling rule for the visible range: unzoomed uses the chart max step
+// starting at 0; a zoomed [xMin, xMax] uses the range width starting at xMin.
 func sampleProfileForRange(maxStep float64, maxPoints int, xMin, xMax *float64) *sampleProfile {
 	profile := newSampleProfile(maxStep, maxPoints)
 	if profile == nil {
@@ -524,60 +524,73 @@ func samplePoint(index, total, stride int) bool {
 	return index == 0 || index == total-1 || index%stride == 0
 }
 
-// 分 band 抽样的边界：前三段固定宽度，第四段覆盖 3000 以上，按图表最大 step 展开。
+// 四套固定稀释规则的步数边界：0-1000、1000-2000、2000-3000、3000+，按总步数选择其中一套并整图统一使用。
 const (
 	sampleBandWidth = 1000.0
 	sampleTailStart = 3000.0
 )
 
-// sampleBand 是一段横坐标及其抽样步长。同一段的步长在所有 run 间共享。
-// sampleBand is one x range and its stride. Every run in the chart shares the stride.
+// sampleBand 是一段横坐标及其抽样步长。按总步数选定后整图只有一段、所有 run 共用同一 stride。
+// sampleBand is one x range and its stride. After selecting by total steps the chart has one band shared by every run.
 type sampleBand struct {
 	start  float64
 	stride int
 }
 
-// sampleProfile 是按显示横坐标划分的抽样规则。规则只依赖 x，不依赖某个 run 的总行数。
-// sampleProfile is a sampler keyed by displayed x. The decision depends on x, not on a run's row count.
+// sampleProfile 是按总步数选出的固定稀释规则，整张图统一使用同一个 stride，不按 x 位置切段。
+// sampleProfile is one fixed dilution rule selected by total steps and applied uniformly across the chart.
 type sampleProfile struct {
 	bands []sampleBand
 }
 
-// newSampleProfile 把最大 step 分成 0-1000、1000-2000、2000-3000、3000+ 四段，
-// 预算按 50%/25%/12.5%/12.5% 分配。图表整体没有超过 maxPoints 时不抽样。
-// newSampleProfile splits the max step into 0-1000, 1000-2000, 2000-3000 and 3000+,
-// with a 50%/25%/12.5%/12.5% budget. A chart within maxPoints is not sampled.
+// newSampleProfile 根据总步数 maxStep 落在 0-1000、1000-2000、2000-3000、3000+ 哪一档，
+// 选择该档的固定稀释步长并整图统一使用。图表总步数没有超过 maxPoints 时不抽样。
+// newSampleProfile selects one fixed stride for the whole chart from the total max step band.
+// A chart whose total steps do not exceed maxPoints is not sampled.
 func newSampleProfile(maxStep float64, maxPoints int) *sampleProfile {
-	// 预算小于 8 时四段分不到各 1 个点，退回逐 key 抽样。
+	// maxPoints 小于 8 时无法分桶，退回逐 key 抽样。
 	if maxPoints < 8 || math.IsNaN(maxStep) || math.IsInf(maxStep, 0) || maxStep <= float64(maxPoints) {
 		return nil
 	}
 	return buildSampleProfile(maxStep, maxPoints, 0)
 }
 
-// buildSampleProfile 以 start 作为新的 0 起点，把 span 分成 0-1000、1000-2000、
-// 2000-3000、3000+ 四段，预算按 50%/25%/12.5%/12.5% 分配。
-// buildSampleProfile lays the four bands over span starting at start with the same budgets.
+// buildSampleProfile 以 span 作为可见总步数、start 作为可见起点，按总步数落入的档位
+// 选出唯一 stride，整段统一使用（0-1000、1000-2000、2000-3000、3000+ 对应原四档预算）。
+// buildSampleProfile picks one stride from the total span's band and applies it to the whole visible range.
 func buildSampleProfile(span float64, maxPoints int, start float64) *sampleProfile {
 	if maxPoints < 8 || math.IsNaN(span) || math.IsInf(span, 0) || span <= 0 {
 		return nil
 	}
+	return &sampleProfile{bands: []sampleBand{{
+		start:  start,
+		stride: sampleStrideForSpan(span, maxPoints),
+	}}}
+}
+
+// sampleStrideForSpan 按总步数 span 所在档位返回固定稀释步长；档位内所有 x 共用同一 stride。
+// sampleStrideForSpan returns the fixed stride for the band containing total steps span.
+func sampleStrideForSpan(span float64, maxPoints int) int {
 	budgets := []int{
 		maxPoints / 2,
 		maxPoints / 4,
 		maxPoints / 8,
 	}
 	budgets = append(budgets, maxPoints-budgets[0]-budgets[1]-budgets[2])
-	tailWidth := span - sampleTailStart
-	if tailWidth < sampleBandWidth {
-		tailWidth = sampleBandWidth
+	switch {
+	case span <= sampleBandWidth:
+		return bandStride(sampleBandWidth, budgets[0])
+	case span <= sampleBandWidth*2:
+		return bandStride(sampleBandWidth, budgets[1])
+	case span <= sampleTailStart:
+		return bandStride(sampleBandWidth, budgets[2])
+	default:
+		tailWidth := span - sampleTailStart
+		if tailWidth < sampleBandWidth {
+			tailWidth = sampleBandWidth
+		}
+		return bandStride(tailWidth, budgets[3])
 	}
-	return &sampleProfile{bands: []sampleBand{
-		{start: start, stride: bandStride(sampleBandWidth, budgets[0])},
-		{start: start + sampleBandWidth, stride: bandStride(sampleBandWidth, budgets[1])},
-		{start: start + sampleBandWidth*2, stride: bandStride(sampleBandWidth, budgets[2])},
-		{start: start + sampleTailStart, stride: bandStride(tailWidth, budgets[3])},
-	}}
 }
 
 // bandStride 返回一段内每个 bucket 的宽度；预算为 0 时返回 0，表示这一段不输出点。
@@ -611,8 +624,8 @@ func (p *sampleProfile) cursor() *sampleCursor {
 	return &sampleCursor{profile: p, band: -1}
 }
 
-// keep 判断这一行所在 bucket 是否还没输出过。x 非单调时应答可能回退，但不影响正常轴。
-// keep reports whether this row's bucket has not been emitted yet.
+// keep 判断这一行所在 bucket 是否还没输出过。整图只有一段，bucket 从可见起点按同一 stride 划分。
+// keep reports whether this row's bucket has not been emitted yet. The whole chart uses one stride from the visible start.
 func (c *sampleCursor) keep(x float64) bool {
 	if c == nil || c.profile == nil {
 		return true
@@ -638,8 +651,8 @@ func (c *sampleCursor) keep(x float64) bool {
 	return false
 }
 
-// bandFor 返回 x 所属的段。低于第一段起点的值按第一段处理，超过最后一段起点的都在最后一段。
-// bandFor returns the band for x. Values below the first band's start use the first band; everything above the last band start uses the tail.
+// bandFor 返回 x 所属的段。整图统一规则只有一段，低于起点或超过起点的值都使用这同一段。
+// bandFor returns the band for x. The uniform profile has a single band for all x.
 func (p *sampleProfile) bandFor(x float64) int {
 	for i := len(p.bands) - 1; i >= 0; i-- {
 		if x >= p.bands[i].start {
@@ -682,7 +695,6 @@ func (db *DB) streamKeyScalars(runID, key string, maxPoints int, profile *sample
 	defer rows.Close()
 
 	index := 0
-	var pending *ScalarPoint
 	for rows.Next() {
 		var x, value float64
 		var step int
@@ -691,14 +703,11 @@ func (db *DB) streamKeyScalars(runID, key string, maxPoints int, profile *sample
 		}
 		point := ScalarPoint{Key: key, Step: x, Value: value, Index: step}
 		if cursor != nil {
-			// Agent: 每个 bucket 只留第一条真实行；最后一条即使被抽掉也补发，保证曲线有终点。
+			// Agent: 每个 bucket 只留第一条真实行；不额外补发末点，保证按固定 stride 等间隔。
 			if cursor.keep(x) {
 				if err := emit(point); err != nil {
 					return err
 				}
-				pending = nil
-			} else {
-				pending = &point
 			}
 		} else if samplePoint(index, total, stride) {
 			if err := emit(point); err != nil {
@@ -707,13 +716,7 @@ func (db *DB) streamKeyScalars(runID, key string, maxPoints int, profile *sample
 		}
 		index++
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if pending != nil {
-		return emit(*pending)
-	}
-	return nil
+	return rows.Err()
 }
 
 // streamHistoryScalarsAxis 对命中自定义横轴的指标替换 s，其余指标仍走原来的内部 step。
@@ -772,7 +775,6 @@ func (db *DB) streamKeyOnAxis(runID, key, axis string, bounds axisStepBounds, ma
 	defer rows.Close()
 
 	index := 0
-	var pending *ScalarPoint
 	for rows.Next() {
 		var axisValue, value float64
 		var step int
@@ -795,18 +797,9 @@ func (db *DB) streamKeyOnAxis(runID, key, axis string, bounds axisStepBounds, ma
 			if err := emit(point); err != nil {
 				return err
 			}
-			pending = nil
-		} else {
-			pending = &point
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if pending != nil {
-		return emit(*pending)
-	}
-	return nil
+	return rows.Err()
 }
 
 type ProjectScalarPoint struct {

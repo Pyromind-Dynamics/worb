@@ -296,16 +296,41 @@ func TestDownsampleSamplesRealScalarRows(t *testing.T) {
 	}
 }
 
+func TestSampleProfileSelectsOneRuleByTotalSteps(t *testing.T) {
+	cases := []struct {
+		span float64
+		want int
+	}{
+		{400, 2},
+		{1000, 2},
+		{1100, 4},
+		{1500, 4},
+		{2000, 4},
+		{2200, 8},
+		{3000, 8},
+		{3001, 8},
+		{4000, 8},
+		{5000, 16},
+		{11895, 72},
+	}
+	for _, tc := range cases {
+		profile := buildSampleProfile(tc.span, 1000, 0)
+		if profile == nil || len(profile.bands) != 1 || profile.bands[0].stride != tc.want {
+			t.Fatalf("span=%v profile=%+v want single stride=%d", tc.span, profile, tc.want)
+		}
+	}
+	if p := newSampleProfile(1500, 1000); p == nil || len(p.bands) != 1 || p.bands[0].stride != 4 {
+		t.Fatalf("total=1500 should use 1000-2000 rule stride 4: %+v", p)
+	}
+}
+
 func TestSampleProfileAlignsDifferentRunLengths(t *testing.T) {
 	profile := newSampleProfile(11895, 1000)
 	if profile == nil {
 		t.Fatal("profile should be enabled above maxPoints")
 	}
-	wantStrides := []int{2, 4, 8, 72}
-	for i, want := range wantStrides {
-		if profile.bands[i].stride != want {
-			t.Fatalf("band[%d] stride=%d want %d", i, profile.bands[i].stride, want)
-		}
+	if len(profile.bands) != 1 || profile.bands[0].stride != 72 {
+		t.Fatalf("bands=%+v want single stride=72", profile.bands)
 	}
 
 	keep := func(maxStep int) map[float64]bool {
@@ -342,14 +367,10 @@ func TestSampleProfileForRangeRebasesZoomWindow(t *testing.T) {
 	xMin, xMax := 3000.0, 3400.0
 	profile := sampleProfileForRange(4000, 1000, &xMin, &xMax)
 	if profile == nil {
-		t.Fatal("zoomed window should keep banded sampling")
+		t.Fatal("zoomed window should keep sampling")
 	}
-	wantStarts := []float64{3000, 4000, 5000, 6000}
-	wantStrides := []int{2, 4, 8, 8}
-	for i := range wantStarts {
-		if profile.bands[i].start != wantStarts[i] || profile.bands[i].stride != wantStrides[i] {
-			t.Fatalf("band[%d]=%+v want start=%v stride=%d", i, profile.bands[i], wantStarts[i], wantStrides[i])
-		}
+	if len(profile.bands) != 1 || profile.bands[0].start != 3000 || profile.bands[0].stride != 2 {
+		t.Fatalf("bands=%+v want single band start=3000 stride=2", profile.bands)
 	}
 	cursor := profile.cursor()
 	var kept []float64
@@ -372,23 +393,21 @@ func TestSampleProfileForRangePartialAndInvalidWindows(t *testing.T) {
 	if plain == nil || want == nil {
 		t.Fatal("full chart should be sampled")
 	}
-	for i := range want.bands {
-		if plain.bands[i] != want.bands[i] {
-			t.Fatalf("band[%d]=%+v want %+v", i, plain.bands[i], want.bands[i])
-		}
+	if len(want.bands) != 1 || len(plain.bands) != 1 || plain.bands[0] != want.bands[0] {
+		t.Fatalf("plain bands=%+v want=%+v", plain.bands, want.bands)
 	}
 
-	// 只设置 xMin：从 xMin 起，另一端沿用图表最大 step。
+	// 只设置 xMin：选区 [3000, 4000] 总步数 1000 → 0-1000 档 stride 2。
 	xMin := 3000.0
 	left := sampleProfileForRange(4000, 1000, &xMin, nil)
-	if left == nil || left.bands[0].start != 3000 || left.bands[0].stride != 2 {
+	if left == nil || len(left.bands) != 1 || left.bands[0].start != 3000 || left.bands[0].stride != 2 {
 		t.Fatalf("left-only bands=%+v", left)
 	}
 
-	// 只设置 xMax：从 0 起，区间宽度为 xMax。
+	// 只设置 xMax：选区 [0, 400] 总步数 400 → 0-1000 档 stride 2。
 	xMax := 400.0
 	right := sampleProfileForRange(4000, 1000, nil, &xMax)
-	if right == nil || right.bands[0].start != 0 || right.bands[0].stride != 2 || right.bands[1].start != 1000 {
+	if right == nil || len(right.bands) != 1 || right.bands[0].start != 0 || right.bands[0].stride != 2 {
 		t.Fatalf("right-only bands=%+v", right)
 	}
 
@@ -397,27 +416,27 @@ func TestSampleProfileForRangePartialAndInvalidWindows(t *testing.T) {
 		t.Fatal("chart within maxPoints must not be sampled even when zoomed")
 	}
 
-	// 起点大于终点时回退到整图规则。
+	// 起点大于终点时回退到整图规则：总步数 4000 → 3000+ 档 stride 8。
 	badMin, badMax := 3400.0, 3000.0
 	back := sampleProfileForRange(4000, 1000, &badMin, &badMax)
-	if back == nil || back.bands[0].start != 0 || back.bands[0].stride != 2 {
+	if back == nil || len(back.bands) != 1 || back.bands[0].start != 0 || back.bands[0].stride != 8 {
 		t.Fatalf("invalid window should fall back to full-chart profile: %+v", back)
 	}
 
-	// NaN / Inf 边界视为未设置：只保留有效的 xMin。
+	// NaN / Inf 边界视为未设置：只保留有效的 xMin，窗口 [3000, 4000] → stride 2。
 	nan := math.NaN()
 	inf := math.Inf(1)
 	withNaNMax := sampleProfileForRange(4000, 1000, &xMin, &nan)
-	if withNaNMax == nil || withNaNMax.bands[0].start != 3000 || withNaNMax.bands[1].start != 4000 {
+	if withNaNMax == nil || len(withNaNMax.bands) != 1 || withNaNMax.bands[0].start != 3000 || withNaNMax.bands[0].stride != 2 {
 		t.Fatalf("NaN xMax should be ignored: %+v", withNaNMax)
 	}
 	withOnlyBad := sampleProfileForRange(4000, 1000, &nan, &inf)
-	if withOnlyBad == nil || withOnlyBad.bands[0].start != 0 {
+	if withOnlyBad == nil || len(withOnlyBad.bands) != 1 || withOnlyBad.bands[0].start != 0 || withOnlyBad.bands[0].stride != 8 {
 		t.Fatalf("non-finite bounds should fall back to full chart: %+v", withOnlyBad)
 	}
 }
 
-func TestStreamHistoryScalarsSampledUsesBands(t *testing.T) {
+func TestStreamHistoryScalarsSampledUsesFixedRule(t *testing.T) {
 	db := setupTestDB(t)
 	run, err := db.UpsertRun(UpsertRunParams{Entity: "local", Project: "history-bands", Name: "run1"})
 	if err != nil {
@@ -439,14 +458,15 @@ func TestStreamHistoryScalarsSampledUsesBands(t *testing.T) {
 	db.Flush()
 
 	var points []ScalarPoint
-	err = db.StreamHistoryScalarsSampled(run.ID, 1000, 11895, []string{"loss"}, nil, nil, func(p ScalarPoint) error {
+	err = db.StreamHistoryScalarsSampled(run.ID, 1000, 1500, []string{"loss"}, nil, nil, func(p ScalarPoint) error {
 		points = append(points, p)
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("StreamHistoryScalarsSampled: %v", err)
 	}
-	want := []float64{0, 2, 4, 6, 8, 9}
+	// 总步数 1500 落在 1000-2000 档：整图 stride 4，不补发末点。
+	want := []float64{0, 4, 8}
 	if len(points) != len(want) {
 		t.Fatalf("points=%v want steps %v", points, want)
 	}
@@ -454,6 +474,66 @@ func TestStreamHistoryScalarsSampledUsesBands(t *testing.T) {
 		if points[i].Step != step {
 			t.Fatalf("point[%d] step=%v want %v", i, points[i].Step, step)
 		}
+	}
+}
+
+func TestStreamHistoryScalarsSampledUsesTotalStepsRuleAcrossRuns(t *testing.T) {
+	db := setupTestDB(t)
+	runA, err := db.UpsertRun(UpsertRunParams{Entity: "local", Project: "history-total-rule", Name: "runA"})
+	if err != nil {
+		t.Fatalf("UpsertRun A: %v", err)
+	}
+	runB, err := db.UpsertRun(UpsertRunParams{Entity: "local", Project: "history-total-rule", Name: "runB"})
+	if err != nil {
+		t.Fatalf("UpsertRun B: %v", err)
+	}
+	insert := func(runID string, from, to int) {
+		batch := make([]struct {
+			Step int
+			Data json.RawMessage
+		}, 0, to-from+1)
+		for step := from; step <= to; step++ {
+			batch = append(batch, struct {
+				Step int
+				Data json.RawMessage
+			}{Step: step, Data: mustJSON(t, map[string]any{"loss": float64(step)})})
+		}
+		if err := db.InsertHistoryBatch(runID, batch); err != nil {
+			t.Fatalf("InsertHistoryBatch: %v", err)
+		}
+	}
+	insert(runA.ID, 0, 1000)
+	insert(runB.ID, 800, 1500)
+	db.Flush()
+
+	collect := func(runID string) []float64 {
+		var points []ScalarPoint
+		if err := db.StreamHistoryScalarsSampled(runID, 1000, 1500, []string{"loss"}, nil, nil, func(p ScalarPoint) error {
+			points = append(points, p)
+			return nil
+		}); err != nil {
+			t.Fatalf("StreamHistoryScalarsSampled: %v", err)
+		}
+		if len(points) == 0 {
+			return nil
+		}
+		steps := make([]float64, len(points))
+		for i, p := range points {
+			steps[i] = p.Step
+			if i > 0 && p.Step-points[i-1].Step != 4 {
+				t.Fatalf("run %s gap=%v at index %d", runID, p.Step-points[i-1].Step, i)
+			}
+		}
+		return steps
+	}
+	a := collect(runA.ID)
+	b := collect(runB.ID)
+	// 图表总步数 1500 → 1000-2000 档 stride 4，两条线整段都用同一 stride，且重叠区网格一致。
+	if len(a) != 251 || a[0] != 0 || a[len(a)-1] != 1000 {
+		t.Fatalf("runA steps=%d first=%v last=%v", len(a), a[0], a[len(a)-1])
+	}
+	if len(b) != 176 || b[0] != 800 || b[len(b)-1] != 1500 {
+		t.Fatalf("runB steps=%d first=%v last=%v", len(b), b[0], b[len(b)-1])
 	}
 }
 
@@ -477,9 +557,10 @@ func TestStreamHistoryScalarsSampledUsesAxisX(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StreamHistoryScalarsSampled: %v", err)
 	}
-	// band 预算 4、宽 1000 → stride 250；x=5 开 bucket，最后一行 x=30 补发。
-	if len(points) != 2 || points[0].Step != 5 || points[1].Step != 30 {
-		t.Fatalf("axis bands points=%v", points)
+	// 总步数 12000 → 3000+ 档，maxPoints=8 时 budget=1、tailWidth=9000 → stride 9000；
+	// x=5 开 bucket，同一 bucket 的后续行不再输出，也不补发末点。
+	if len(points) != 1 || points[0].Step != 5 {
+		t.Fatalf("axis fixed-rule points=%v want only step 5", points)
 	}
 }
 
@@ -513,13 +594,68 @@ func TestStreamHistoryScalarsSampledRebasesZoomWindow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StreamHistoryScalarsSampled: %v", err)
 	}
-	// 选区共 400 步，按新的 0-1000 段 stride=2 输出 3000,3002,...,3400。
+	// 选区共 400 步，落入 0-1000 档 stride=2，整个选区统一输出 3000,3002,...,3400。
 	if len(points) != 201 {
 		t.Fatalf("zoom window points=%d want 201", len(points))
 	}
 	for i, p := range points {
 		if wantStep := float64(3000 + i*2); p.Step != wantStep {
 			t.Fatalf("point[%d] step=%v want %v", i, p.Step, wantStep)
+		}
+	}
+}
+
+func TestStreamHistoryScalarsSampledZoomTo1100StepsUses1000To2000Rule(t *testing.T) {
+	db := setupTestDB(t)
+	run, err := db.UpsertRun(UpsertRunParams{Entity: "local", Project: "history-zoom-1100", Name: "run1"})
+	if err != nil {
+		t.Fatalf("UpsertRun: %v", err)
+	}
+	batch := make([]struct {
+		Step int
+		Data json.RawMessage
+	}, 0, 4001)
+	for step := 0; step <= 4000; step++ {
+		batch = append(batch, struct {
+			Step int
+			Data json.RawMessage
+		}{Step: step, Data: mustJSON(t, map[string]any{"loss": float64(step)})})
+	}
+	if err := db.InsertHistoryBatch(run.ID, batch); err != nil {
+		t.Fatalf("InsertHistoryBatch: %v", err)
+	}
+	db.Flush()
+
+	collect := func(xMin, xMax *float64) []ScalarPoint {
+		var points []ScalarPoint
+		if err := db.StreamHistoryScalarsSampled(run.ID, 1000, 4000, []string{"loss"}, xMin, xMax, func(p ScalarPoint) error {
+			points = append(points, p)
+			return nil
+		}); err != nil {
+			t.Fatalf("StreamHistoryScalarsSampled: %v", err)
+		}
+		return points
+	}
+	// 未框选总步数 4000 → 3000+ 档 stride 8。
+	full := collect(nil, nil)
+	if len(full) != 501 || full[0].Step != 0 || full[len(full)-1].Step != 4000 {
+		t.Fatalf("full chart points=%d first=%v last=%v", len(full), full[0].Step, full[len(full)-1].Step)
+	}
+	for i := 1; i < len(full); i++ {
+		if full[i].Step-full[i-1].Step != 8 {
+			t.Fatalf("full chart gap=%v at %d", full[i].Step-full[i-1].Step, i)
+		}
+	}
+
+	// 框选 400-1500 共 1100 步 → 1000-2000 档 stride 4，整段重新取样 276 点。
+	xMin, xMax := 400.0, 1500.0
+	window := collect(&xMin, &xMax)
+	if len(window) != 276 || window[0].Step != 400 || window[len(window)-1].Step != 1500 {
+		t.Fatalf("zoom 1100 points=%d first=%v last=%v", len(window), window[0].Step, window[len(window)-1].Step)
+	}
+	for i, p := range window {
+		if want := float64(400 + i*4); p.Step != want {
+			t.Fatalf("point[%d] step=%v want %v", i, p.Step, want)
 		}
 	}
 }
@@ -585,9 +721,14 @@ func TestStreamHistoryScalarsSampledFractionalWindow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StreamHistoryScalarsSampled: %v", err)
 	}
-	// 窗口外的 3000 不能返回；从 3001 起按 stride=2 取样，末行 3400 补发。
-	if len(points) != 201 || points[0].Step != 3001 || points[1].Step != 3003 || points[len(points)-1].Step != 3400 {
+	// 窗口外的 3000 不能返回；从 3001 起按 stride=2 取样，末行 3400 与 3399 同 bucket 不补发。
+	if len(points) != 200 || points[0].Step != 3001 || points[1].Step != 3003 || points[len(points)-1].Step != 3399 {
 		t.Fatalf("fractional window got %d points first=%v second=%v last=%v", len(points), points[0].Step, points[1].Step, points[len(points)-1].Step)
+	}
+	for i := 1; i < len(points); i++ {
+		if points[i].Step-points[i-1].Step != 2 {
+			t.Fatalf("fractional window gap=%v at %d", points[i].Step-points[i-1].Step, i)
+		}
 	}
 }
 
@@ -621,21 +762,14 @@ func TestStreamHistoryScalarsSampledCrossesRebasedBands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StreamHistoryScalarsSampled: %v", err)
 	}
-	// 选区宽 2200：[900,1900) stride 2、[1900,2900) stride 4、[2900,3100] stride 8。
-	if len(points) != 776 {
-		t.Fatalf("cross-band points=%d want 776", len(points))
+	// 选区宽 2200 落在 2000-3000 档：整段统一 stride 8，不再按 x 位置切 2/4/8。
+	if len(points) != 276 {
+		t.Fatalf("wide window points=%d want 276", len(points))
 	}
-	checks := map[int]float64{
-		0:   900,
-		499: 1898,
-		500: 1900,
-		749: 2896,
-		750: 2900,
-		775: 3100,
-	}
-	for index, want := range checks {
-		if points[index].Step != want {
-			t.Fatalf("point[%d] step=%v want %v", index, points[index].Step, want)
+	for i, p := range points {
+		want := float64(900 + i*8)
+		if p.Step != want {
+			t.Fatalf("point[%d] step=%v want %v", i, p.Step, want)
 		}
 	}
 }
@@ -670,7 +804,7 @@ func TestStreamHistoryScalarsSampledSingleBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StreamHistoryScalarsSampled: %v", err)
 	}
-	// 只给 xMin 时窗口为 [3000, 4000]，数据 3000..3420 全在 0-1000 段，stride 2。
+	// 只给 xMin 时窗口为 [3000, 4000]，总步数 1000 落在 0-1000 档，整段 stride 2。
 	if len(points) != 211 || points[0].Step != 3000 || points[len(points)-1].Step != 3420 {
 		t.Fatalf("single-bound points=%d first=%v last=%v", len(points), points[0].Step, points[len(points)-1].Step)
 	}
