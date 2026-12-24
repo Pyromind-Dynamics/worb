@@ -134,6 +134,9 @@ const (
 	SQLCountScalarsByKey   SQLID = 235
 	SQLCountScalarsOnAxis  SQLID = 236
 	SQLSelectScalarsOnAxis SQLID = 237
+	// Agent: 按 key 取图表实际显示横坐标的最大值，用于按图表单独选择固定稀释步长。
+	SQLMaxScalarXByRunKeys SQLID = 238
+	SQLMaxAxisXByRunKeys   SQLID = 239
 
 	SQLSelectDeletedRun     SQLID = 300
 	SQLSelectDeletedProject SQLID = 301
@@ -529,6 +532,11 @@ func loadSQLiteSQLs() {
 			ON a.run_id = s.run_id AND a.step = s.step AND a.key = ?
 			WHERE s.run_id = ? AND s.key = ? AND s.step >= ? AND s.step <= ?
 			ORDER BY s.step`,
+		SQLMaxScalarXByRunKeys: `SELECT key, MAX(COALESCE(x_step, step)) FROM history_scalars
+			WHERE run_id = ? AND key IN ({in}) GROUP BY key`,
+		SQLMaxAxisXByRunKeys: `SELECT s.key, MAX(a.value) FROM history_scalars s JOIN history_scalars a
+			ON a.run_id = s.run_id AND a.step = s.step AND a.key = ?
+			WHERE s.run_id = ? AND s.key IN ({in}) GROUP BY s.key`,
 
 		SQLSelectDeletedRun: `SELECT id FROM runs WHERE deleted_at IS NOT NULL LIMIT 1`,
 		// Agent: 按 id 排序取前 N 个软删 run。N 为暂缓中的 run 数加 1，保证至少有一个不在暂缓里的候选。
@@ -721,6 +729,11 @@ func loadMySQLSQLs() {
 			ON a.run_id = s.run_id AND a.step = s.step AND a.` + "`key`" + ` = ?
 			WHERE s.run_id = ? AND s.` + "`key`" + ` = ? AND s.step >= ? AND s.step <= ?
 			ORDER BY s.step`,
+		SQLMaxScalarXByRunKeys: `SELECT ` + "`key`" + `, MAX(COALESCE(x_step, step)) FROM history_scalars
+			WHERE run_id = ? AND ` + "`key`" + ` IN ({in}) GROUP BY ` + "`key`",
+		SQLMaxAxisXByRunKeys: `SELECT s.` + "`key`" + `, MAX(a.value) FROM history_scalars s JOIN history_scalars a
+			ON a.run_id = s.run_id AND a.step = s.step AND a.` + "`key`" + ` = ?
+			WHERE s.run_id = ? AND s.` + "`key`" + ` IN ({in}) GROUP BY s.` + "`key`",
 
 		SQLSelectDeletedRun: `SELECT id FROM runs WHERE deleted_at IS NOT NULL LIMIT 1`,
 		// Agent: 按 id 排序取前 N 个软删 run。N 为暂缓中的 run 数加 1，保证至少有一个不在暂缓里的候选。

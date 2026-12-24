@@ -322,6 +322,118 @@ func (db *DB) GetHistoryKeys(runID string) ([]string, error) {
 	return visible, nil
 }
 
+// GetHistoryKeyMaxSteps 按图表实际显示的横坐标口径，返回每个 key 的最大 step。
+// 普通 key 取 COALESCE(x_step, step)；命中自定义横轴的 key 取同一内部 step 上横轴指标的最大值。
+// 这样前端选固定稀释规则时就不会把 run 级 MaxStepSort / historyLineCount 当成某张图的总步数。
+func (db *DB) GetHistoryKeyMaxSteps(runID string, filterKeys []string) (map[string]float64, error) {
+	out := map[string]float64{}
+	if len(filterKeys) == 0 {
+		return out, nil
+	}
+	rules, err := db.metricRulesForRun(runID)
+	if err != nil {
+		return nil, err
+	}
+	plain := make([]string, 0, len(filterKeys))
+	axisKeys := map[string][]string{}
+	axisOrder := make([]string, 0, 1)
+	seen := map[string]struct{}{}
+	for _, key := range filterKeys {
+		if key == "" {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		if rules.hidden(key) {
+			continue
+		}
+		axis, custom := rules.stepMetric(key)
+		if !custom {
+			plain = append(plain, key)
+			continue
+		}
+		if _, ok := axisKeys[axis]; !ok {
+			axisOrder = append(axisOrder, axis)
+		}
+		axisKeys[axis] = append(axisKeys[axis], key)
+	}
+	if len(plain) > 0 {
+		maxes, err := db.maxScalarXByKeys(runID, plain)
+		if err != nil {
+			return nil, err
+		}
+		for key, value := range maxes {
+			out[key] = value
+		}
+	}
+	for _, axis := range axisOrder {
+		maxes, err := db.maxAxisXByKeys(runID, axis, axisKeys[axis])
+		if err != nil {
+			return nil, err
+		}
+		for key, value := range maxes {
+			out[key] = value
+		}
+	}
+	return out, nil
+}
+
+func (db *DB) maxScalarXByKeys(runID string, keys []string) (map[string]float64, error) {
+	out := map[string]float64{}
+	if len(keys) == 0 {
+		return out, nil
+	}
+	query := sqlIn(db.SQL(SQLMaxScalarXByRunKeys), "{in}", len(keys))
+	args := make([]any, 0, len(keys)+1)
+	args = append(args, runID)
+	for _, key := range keys {
+		args = append(args, key)
+	}
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		var value float64
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, err
+		}
+		out[key] = value
+	}
+	return out, rows.Err()
+}
+
+func (db *DB) maxAxisXByKeys(runID, axis string, keys []string) (map[string]float64, error) {
+	out := map[string]float64{}
+	if axis == "" || len(keys) == 0 {
+		return out, nil
+	}
+	query := sqlIn(db.SQL(SQLMaxAxisXByRunKeys), "{in}", len(keys))
+	args := make([]any, 0, len(keys)+2)
+	args = append(args, axis, runID)
+	for _, key := range keys {
+		args = append(args, key)
+	}
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		var value float64
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, err
+		}
+		out[key] = value
+	}
+	return out, rows.Err()
+}
+
 // isSQLiteBusy 同时识别 SQLite 锁和 MySQL 的死锁、锁等待超时。
 // isSQLiteBusy reports SQLite locks and MySQL deadlock or lock-wait timeout.
 func isSQLiteBusy(err error) bool {
@@ -418,7 +530,7 @@ type ScalarPoint struct {
 // StreamHistoryScalars 按 run 流出标量。有 define_metric 时，自定义横轴的 s 换成横轴指标的值。
 // StreamHistoryScalars streams scalars for one run. With define_metric, a custom axis replaces s with that metric's value.
 func (db *DB) StreamHistoryScalars(runID string, maxPoints int, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
-	return db.streamHistoryScalars(runID, maxPoints, nil, filterKeys, xMin, xMax, emit)
+	return db.streamHistoryScalars(runID, maxPoints, sampleProfiles{}, filterKeys, xMin, xMax, emit)
 }
 
 // StreamHistoryScalarsSampled 根据图表总步数（最长线最大 step，或框选后的选区总步数）
@@ -428,7 +540,45 @@ func (db *DB) StreamHistoryScalars(runID string, maxPoints int, filterKeys []str
 // and shares it across every run and every x in the chart.
 // A zero sampleMaxStep, or one within maxPoints, falls back to per-key sampling.
 func (db *DB) StreamHistoryScalarsSampled(runID string, maxPoints int, sampleMaxStep float64, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
-	return db.streamHistoryScalars(runID, maxPoints, sampleProfileForRange(sampleMaxStep, maxPoints, xMin, xMax), filterKeys, xMin, xMax, emit)
+	profiles := sampleProfiles{fallback: sampleProfileForRange(sampleMaxStep, maxPoints, xMin, xMax)}
+	return db.streamHistoryScalars(runID, maxPoints, profiles, filterKeys, xMin, xMax, emit)
+}
+
+// StreamHistoryScalarsSampledByKey 按每个 key 自己的图表显示总步数选择固定稀释步长；
+// 没有出现在 keyMaxSteps 里的 key 回退到 sampleMaxStep，保持对旧调用方的兼容。
+func (db *DB) StreamHistoryScalarsSampledByKey(runID string, maxPoints int, sampleMaxStep float64, keyMaxSteps map[string]float64, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
+	profiles := sampleProfilesForKeys(maxPoints, sampleMaxStep, keyMaxSteps, xMin, xMax)
+	return db.streamHistoryScalars(runID, maxPoints, profiles, filterKeys, xMin, xMax, emit)
+}
+
+// sampleProfiles 保存一份兜底规则和按 key 覆盖的规则；整张图的所有线仍由同一个 key 的最大步数决定。
+type sampleProfiles struct {
+	fallback *sampleProfile
+	byKey    map[string]*sampleProfile
+}
+
+func (p sampleProfiles) forKey(key string) *sampleProfile {
+	if p.byKey != nil {
+		if profile, ok := p.byKey[key]; ok {
+			return profile
+		}
+	}
+	return p.fallback
+}
+
+func sampleProfilesForKeys(maxPoints int, sampleMaxStep float64, keyMaxSteps map[string]float64, xMin, xMax *float64) sampleProfiles {
+	profiles := sampleProfiles{fallback: sampleProfileForRange(sampleMaxStep, maxPoints, xMin, xMax)}
+	if len(keyMaxSteps) == 0 {
+		return profiles
+	}
+	profiles.byKey = make(map[string]*sampleProfile, len(keyMaxSteps))
+	for key, maxStep := range keyMaxSteps {
+		if key == "" {
+			continue
+		}
+		profiles.byKey[key] = sampleProfileForRange(maxStep, maxPoints, xMin, xMax)
+	}
+	return profiles
 }
 
 // sampleProfileForRange 为当前可见范围生成唯一一套采样规则：未缩放时总步数取图表最大 step、从 0 起；
@@ -469,7 +619,7 @@ func finiteBound(p *float64) (float64, bool) {
 	return *p, true
 }
 
-func (db *DB) streamHistoryScalars(runID string, maxPoints int, profile *sampleProfile, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
+func (db *DB) streamHistoryScalars(runID string, maxPoints int, profiles sampleProfiles, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
 	if len(filterKeys) == 0 {
 		return nil
 	}
@@ -483,16 +633,16 @@ func (db *DB) streamHistoryScalars(runID string, maxPoints int, profile *sampleP
 		return err
 	}
 	if rules.empty() {
-		return db.streamHistoryScalarsStored(runID, maxPoints, profile, filterKeys, xMin, xMax, emit)
+		return db.streamHistoryScalarsStored(runID, maxPoints, profiles, filterKeys, xMin, xMax, emit)
 	}
-	return db.streamHistoryScalarsAxis(runID, rules, maxPoints, profile, filterKeys, xMin, xMax, emit)
+	return db.streamHistoryScalarsAxis(runID, rules, maxPoints, profiles, filterKeys, xMin, xMax, emit)
 }
 
 // streamHistoryScalarsStored 按库里的 x_step/step 流出标量；超过 maxPoints 时等距抽样真实行。
 // streamHistoryScalarsStored streams stored scalars; beyond maxPoints it samples real rows evenly.
-func (db *DB) streamHistoryScalarsStored(runID string, maxPoints int, profile *sampleProfile, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
+func (db *DB) streamHistoryScalarsStored(runID string, maxPoints int, profiles sampleProfiles, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
 	for _, key := range filterKeys {
-		if err := db.streamKeyScalars(runID, key, maxPoints, profile, xMin, xMax, emit); err != nil {
+		if err := db.streamKeyScalars(runID, key, maxPoints, profiles.forKey(key), xMin, xMax, emit); err != nil {
 			return err
 		}
 	}
@@ -721,13 +871,14 @@ func (db *DB) streamKeyScalars(runID, key string, maxPoints int, profile *sample
 
 // streamHistoryScalarsAxis 对命中自定义横轴的指标替换 s，其余指标仍走原来的内部 step。
 // streamHistoryScalarsAxis replaces s for metrics that use a custom axis. Other metrics keep the internal step.
-func (db *DB) streamHistoryScalarsAxis(runID string, rules metricRules, maxPoints int, profile *sampleProfile, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
+func (db *DB) streamHistoryScalarsAxis(runID string, rules metricRules, maxPoints int, profiles sampleProfiles, filterKeys []string, xMin, xMax *float64, emit func(ScalarPoint) error) error {
 	boundsCache := map[string]axisStepBounds{}
 	for _, key := range filterKeys {
 		// Agent: hidden 的指标不进入三个画图接口。
 		if rules.hidden(key) {
 			continue
 		}
+		profile := profiles.forKey(key)
 		axis, custom := rules.stepMetric(key)
 		if !custom {
 			if err := db.streamKeyScalars(runID, key, maxPoints, profile, xMin, xMax, emit); err != nil {

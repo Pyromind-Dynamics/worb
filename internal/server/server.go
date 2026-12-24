@@ -162,6 +162,7 @@ func (s *Server) setupRoutes() {
 			r.Get("/runs/{runID}", s.apiGetRun)
 			r.Get("/runs/{runID}/history", s.apiGetHistory)
 			r.Get("/runs/{runID}/history/keys", s.apiGetHistoryKeys)
+			r.Get("/runs/{runID}/history/key-max-steps", s.apiGetHistoryKeyMaxSteps)
 			r.Get("/runs/{runID}/histograms", s.apiGetHistograms)
 			r.Get("/runs/{runID}/logs", s.apiGetLogs)
 			r.Get("/runs/{runID}/files", s.apiGetFiles)
@@ -598,6 +599,27 @@ func (s *Server) apiGetHistoryKeys(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(keys)
 }
 
+// apiGetHistoryKeyMaxSteps 返回请求 key 在图表横轴口径下的最大 step。
+// 自定义横轴 key 用横轴指标最大值，其余 key 用 COALESCE(x_step, step) 最大值。
+func (s *Server) apiGetHistoryKeyMaxSteps(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "runID")
+	if _, ok := s.authorizeRun(r, runID); !ok {
+		http.Error(w, "run not found", http.StatusNotFound)
+		return
+	}
+	var keys []string
+	if keysParam := r.URL.Query().Get("keys"); keysParam != "" {
+		keys = strings.Split(keysParam, ",")
+	}
+	maxSteps, err := s.store.GetHistoryKeyMaxSteps(runID, keys)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(maxSteps)
+}
+
 func (s *Server) apiGetHistory(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "runID")
 	if _, ok := s.authorizeRun(r, runID); !ok {
@@ -627,6 +649,13 @@ func (s *Server) apiGetHistory(w http.ResponseWriter, r *http.Request) {
 			sampleMaxStep = f
 		}
 	}
+	// Agent: 新的前端按 key 传各自图表的显示总步数，避免不同横轴/不同 key 被 run 级总步数带偏。
+	var sampleKeyMaxSteps map[string]float64
+	if v := r.URL.Query().Get("sampleKeyMaxSteps"); v != "" {
+		if err := json.Unmarshal([]byte(v), &sampleKeyMaxSteps); err != nil {
+			sampleKeyMaxSteps = nil
+		}
+	}
 
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -635,7 +664,7 @@ func (s *Server) apiGetHistory(w http.ResponseWriter, r *http.Request) {
 	enc := json.NewEncoder(w)
 	n := 0
 
-	err := s.store.StreamHistoryScalarsSampled(runID, maxPoints, sampleMaxStep, filterKeys, xMin, xMax, func(p store.ScalarPoint) error {
+	emit := func(p store.ScalarPoint) error {
 		if err := enc.Encode(p); err != nil {
 			return err
 		}
@@ -644,7 +673,13 @@ func (s *Server) apiGetHistory(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 		return nil
-	})
+	}
+	var err error
+	if len(sampleKeyMaxSteps) > 0 {
+		err = s.store.StreamHistoryScalarsSampledByKey(runID, maxPoints, sampleMaxStep, sampleKeyMaxSteps, filterKeys, xMin, xMax, emit)
+	} else {
+		err = s.store.StreamHistoryScalarsSampled(runID, maxPoints, sampleMaxStep, filterKeys, xMin, xMax, emit)
+	}
 	if err != nil {
 		if n == 0 {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

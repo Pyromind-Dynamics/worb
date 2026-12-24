@@ -818,3 +818,127 @@ func mustJSON(t *testing.T, v map[string]any) json.RawMessage {
 	}
 	return data
 }
+
+func TestGetHistoryKeyMaxStepsUsesDisplayedCustomAxis(t *testing.T) {
+	db := setupTestDB(t)
+	config := metricConfig(t, []any{
+		map[string]any{"2": "*", "4": "train/global_step"},
+	})
+	// 模拟日志行内部 _step 已到 11895，但图表自定义横轴 train/global_step 只到 1656。
+	rows := make([]map[string]any, 1657)
+	for i := range rows {
+		internalStep := float64(i) * 11895.0 / 1656.0
+		rows[i] = map[string]any{
+			"_step":             math.Floor(internalStep),
+			"train/global_step": float64(i),
+			"train/loss":        1.0 - float64(i)/2000.0,
+		}
+	}
+	run := insertAxisRun(t, db, "history-key-max-axis", config, rows)
+
+	maxSteps, err := db.GetHistoryKeyMaxSteps(run.ID, []string{"train/loss"})
+	if err != nil {
+		t.Fatalf("GetHistoryKeyMaxSteps: %v", err)
+	}
+	if got := maxSteps["train/loss"]; got != 1656 {
+		t.Fatalf("train/loss max=%v want 1656 (custom axis, not internal _step 11895)", got)
+	}
+
+	var points []ScalarPoint
+	err = db.StreamHistoryScalarsSampledByKey(
+		run.ID,
+		1000,
+		11895,
+		map[string]float64{"train/loss": maxSteps["train/loss"]},
+		[]string{"train/loss"},
+		nil,
+		nil,
+		func(p ScalarPoint) error {
+			points = append(points, p)
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("StreamHistoryScalarsSampledByKey: %v", err)
+	}
+	if len(points) != 415 {
+		t.Fatalf("points=%d want 415 (0..1656 stride 4)", len(points))
+	}
+	for i, p := range points {
+		if want := float64(i * 4); p.Step != want {
+			t.Fatalf("point[%d] step=%v want %v", i, p.Step, want)
+		}
+	}
+}
+
+func TestGetHistoryKeyMaxStepsPlainKeysAndFallbackSampling(t *testing.T) {
+	db := setupTestDB(t)
+	run := insertAxisRun(t, db, "history-key-max-plain", nil, []map[string]any{
+		{"_step": 0.0, "short": 1.0, "long": 1.0},
+		{"_step": 4.0, "short": 1.1, "long": 1.1},
+		{"_step": 8.0, "short": 1.2, "long": 1.2},
+		{"_step": 12.0, "short": 1.3, "long": 1.3},
+		{"_step": 16.0, "short": 1.4, "long": 1.4},
+		{"_step": 1656.0, "short": 2.0},
+		{"_step": 11895.0, "long": 2.0},
+	})
+
+	maxSteps, err := db.GetHistoryKeyMaxSteps(run.ID, []string{"short", "long", "missing"})
+	if err != nil {
+		t.Fatalf("GetHistoryKeyMaxSteps: %v", err)
+	}
+	if maxSteps["short"] != 1656 || maxSteps["long"] != 11895 {
+		t.Fatalf("maxSteps=%v want short=1656 long=11895", maxSteps)
+	}
+	if _, ok := maxSteps["missing"]; ok {
+		t.Fatalf("missing key should be omitted: %v", maxSteps)
+	}
+
+	// keyMaxSteps 未提供的 key 仍回退到 sampleMaxStep，保持旧调用方兼容。
+	var points []ScalarPoint
+	err = db.StreamHistoryScalarsSampledByKey(
+		run.ID,
+		1000,
+		4000,
+		map[string]float64{"short": 1656},
+		[]string{"short", "long"},
+		nil,
+		nil,
+		func(p ScalarPoint) error {
+			points = append(points, p)
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("StreamHistoryScalarsSampledByKey fallback: %v", err)
+	}
+	byKey := map[string][]float64{}
+	for _, p := range points {
+		byKey[p.Key] = append(byKey[p.Key], p.Step)
+	}
+	if got := byKey["short"]; len(got) != 6 || got[0] != 0 || got[5] != 1656 {
+		t.Fatalf("short points=%v want 0,4,8,12,16,1656 (stride 4)", got)
+	}
+	if got := byKey["long"]; len(got) != 4 || got[0] != 0 || got[1] != 8 || got[2] != 16 || got[3] != 11895 {
+		t.Fatalf("long points=%v want 0,8,16,11895 (fallback stride 8)", got)
+	}
+}
+
+func TestGetHistoryKeyMaxStepsGroupsByCustomAxis(t *testing.T) {
+	db := setupTestDB(t)
+	config := metricConfig(t, []any{
+		map[string]any{"2": "train/*", "4": "train/global_step"},
+		map[string]any{"2": "*", "4": "system/step"},
+	})
+	run := insertAxisRun(t, db, "history-key-max-multi-axis", config, []map[string]any{
+		{"_step": 0.0, "train/loss": 1.0, "train/global_step": 10.0, "system/mem": 2.0, "system/step": 100.0},
+		{"_step": 1.0, "train/loss": 2.0, "train/global_step": 20.0, "system/mem": 3.0, "system/step": 5.0},
+	})
+	maxSteps, err := db.GetHistoryKeyMaxSteps(run.ID, []string{"train/loss", "system/mem"})
+	if err != nil {
+		t.Fatalf("GetHistoryKeyMaxSteps: %v", err)
+	}
+	if maxSteps["train/loss"] != 20 || maxSteps["system/mem"] != 100 {
+		t.Fatalf("maxSteps=%v want train/loss=20 system/mem=100", maxSteps)
+	}
+}

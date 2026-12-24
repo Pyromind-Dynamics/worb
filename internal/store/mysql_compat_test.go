@@ -110,6 +110,7 @@ func TestMySQLAllSQLStatements(t *testing.T) {
 		SQLStorageUsage, SQLListRunsLite, SQLUpdateForkedRun, SQLInsertForkedRun,
 		SQLSelectAxisStepBounds, SQLSelectAxisStepProbe, SQLSelectScalarsBucketID,
 		SQLCountScalarsOnAxis, SQLSelectScalarsOnAxis,
+		SQLMaxScalarXByRunKeys, SQLMaxAxisXByRunKeys,
 		SQLMaxStepsByRuns, SQLMaxValuesByRunKey, SQLMaxScalarStepByRunKey, SQLMaxHistStepByRunKey,
 	}
 	for _, id := range ids {
