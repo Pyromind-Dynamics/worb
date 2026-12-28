@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -155,11 +157,55 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// logReceivedParams 按收到的样子输出本次采集的 URL 和 JSON 正文。不解析字段，不写 Authorization。
-// logReceivedParams logs this collection request's URL and JSON body as received. It does not parse fields or log Authorization.
+var headerSeparators = strings.NewReplacer("-", "", "_", "", ".", "")
+
+func isCredentialHeader(name string) bool {
+	name = headerSeparators.Replace(strings.ToLower(name))
+	for _, marker := range []string{
+		"auth", "cookie", "token", "secret", "password", "passwd", "credential",
+		"apikey", "accesskey", "privatekey", "wandbkey", "clientkey", "securitykey",
+		"signature", "session", "jwt", "csrf", "xsrf", "clientcert",
+	} {
+		if strings.Contains(name, marker) {
+			return true
+		}
+	}
+	return name == "key" || name == "xkey"
+}
+
+func isCredentialValue(value string) bool {
+	value = strings.TrimSpace(value)
+	if i := strings.IndexAny(value, " \t"); i > 0 {
+		switch strings.ToLower(value[:i]) {
+		case "bearer", "basic", "digest", "negotiate", "token", "aws4-hmac-sha256":
+			return true
+		}
+	}
+	if strings.Contains(value, "=") {
+		for _, part := range strings.FieldsFunc(value, func(r rune) bool {
+			return r == '?' || r == '&' || r == ';'
+		}) {
+			if key, _, ok := strings.Cut(part, "="); ok && isCredentialHeader(strings.TrimSpace(key)) {
+				return true
+			}
+		}
+	}
+	return strings.HasPrefix(value, "eyJ") && strings.Count(value, ".") == 2
+}
+
 func logReceivedParams(r *http.Request, body []byte) {
-	// Agent: 第一段是请求行里的原始地址，第二段是正文原字节，避免不同客户端的格式被整理掉。
-	log.Printf("[filestream]\n%s\n%s", rawRequestURL(r), body)
+	var headers strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(r.Header)) {
+		if isCredentialHeader(name) {
+			continue
+		}
+		for _, value := range r.Header[name] {
+			if value != "" && !isCredentialValue(value) {
+				fmt.Fprintf(&headers, " %s=%q", name, value)
+			}
+		}
+	}
+	log.Printf("[filestream]%s\n%s\n%s", headers.String(), rawRequestURL(r), body)
 }
 
 // rawRequestURL 返回请求行中的原始 URI，并在前面保留本次请求的 Host。不解码 path 或 query。

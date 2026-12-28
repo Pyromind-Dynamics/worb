@@ -5,7 +5,6 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 
@@ -13,6 +12,16 @@ import (
 	"github.com/sarna/worb/internal/auth"
 	"github.com/sarna/worb/internal/store"
 )
+
+func captureLogs(f func()) string {
+	var logs bytes.Buffer
+	func() {
+		defer log.SetOutput(log.Writer())
+		log.SetOutput(&logs)
+		f()
+	}()
+	return logs.String()
+}
 
 func TestServeHTTPLogsReceivedParams(t *testing.T) {
 	db := openTestDB(t)
@@ -22,18 +31,23 @@ func TestServeHTTPLogsReceivedParams(t *testing.T) {
 
 	target := "/files/url%2Dentity/demo/run1/file_stream?foo=1&bar=a%20b"
 	body := []byte(`{"complete":false, "files" : {"wandb-history.jsonl":{"content":["{\"loss\":0.5,\"_step\":1}"],"offset":0}}}`)
-	var logs bytes.Buffer
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(body))
-	newTestRouter(db).ServeHTTP(rec, req)
+	req.Header.Set("X-Task-Id", "123")
+	req.Header.Set("X-Node-Code", "Train/Stage_1")
+	req.Header.Set("Example-Label", "demo")
+	req.Header.Add("X-Trace", "first")
+	req.Header.Add("X-Trace", "second")
+	req.Header.Set("X-Api-Key", "private-key")
+	got := captureLogs(func() { newTestRouter(db).ServeHTTP(rec, req) })
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
 	}
-	got := logs.String()
+	want := `[filestream] Example-Label="demo" X-Node-Code="Train/Stage_1" X-Task-Id="123" X-Trace="first" X-Trace="second"`
+	if !strings.Contains(got, want+"\n") || strings.Contains(got, "private-key") {
+		t.Fatalf("unexpected request headers:\n%s", got)
+	}
 	if !strings.Contains(got, req.Host+target) || !strings.Contains(got, string(body)) {
 		t.Fatalf("log missing raw url or json:\n%s", got)
 	}
@@ -50,20 +64,47 @@ func TestServeHTTPLogsParamsWhenBodyIsInvalid(t *testing.T) {
 
 	target := "/files/url-entity/demo/run1/file_stream?x=1&y=2"
 	body := []byte(`{"files":`)
-	var logs bytes.Buffer
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(body))
-	newTestRouter(db).ServeHTTP(rec, req)
+	req.Header.Set("Experiment", "sft")
+	req.Header.Set("Cookie", "session=private-cookie")
+	got := captureLogs(func() { newTestRouter(db).ServeHTTP(rec, req) })
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status %d", rec.Code)
 	}
-	got := logs.String()
+	if !strings.Contains(got, `[filestream] Experiment="sft"`+"\n") || strings.Contains(got, "private-cookie") {
+		t.Fatalf("unexpected headers for invalid JSON:\n%s", got)
+	}
 	if !strings.Contains(got, req.Host+target) || !strings.Contains(got, string(body)) {
 		t.Fatalf("log missing raw url or invalid json:\n%s", got)
+	}
+}
+
+func TestLogReceivedParamsSkipsCredentials(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/file_stream", nil)
+	for _, name := range []string{
+		"Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-Auth-Token",
+		"X-API-Key", "WANDB_API_KEY", "X-AccessKey", "X-Client-Secret", "X-Password",
+		"X-Credential", "X-Signature", "X-Session-Id", "X-Forwarded-Access-Token",
+		"X-Client-Key", "X-Security-Key", "X-Wandb-Key",
+	} {
+		req.Header.Set(name, "private-value")
+	}
+	req.Header.Set("X-Other", "Bearer private-token")
+	req.Header.Add("X-Other", "Basic private-auth")
+	req.Header.Add("X-Other", "eyJhbGci.private-payload.signature")
+	req.Header.Set("X-Original-Url", "/upload?a=1&access_token=private-query")
+	writeLog := func() { logReceivedParams(req, []byte("{}")) }
+	got := captureLogs(writeLog)
+	if !strings.HasSuffix(got, "[filestream]\n"+req.Host+"/file_stream\n{}\n") || strings.Contains(got, "private-") {
+		t.Fatalf("unexpected log when all headers are credentials:\n%s", got)
+	}
+
+	req.Header.Add("X-Other", "123\nforged")
+	got = captureLogs(writeLog)
+	if !strings.Contains(got, `[filestream] X-Other="123\nforged"`+"\n") || strings.Contains(got, "private-") {
+		t.Fatalf("unexpected log with mixed header values:\n%s", got)
 	}
 }
 
