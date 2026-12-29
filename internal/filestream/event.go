@@ -46,7 +46,7 @@ func (j batchJob) emit(route kafka.Route, send func(kafka.Message), drop func(st
 		"received_at": j.receivedAt,
 		"metadata":    j.metadata,
 		"data": map[string]any{
-			"schema_version": 3,
+			"schema_version": 1,
 			"user_uid":       j.userUID,
 			"auth_source":    j.authSource,
 			"complete":       j.complete,
