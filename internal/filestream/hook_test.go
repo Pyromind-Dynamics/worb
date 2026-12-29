@@ -102,7 +102,7 @@ func TestOversizedSummaryBeforeEnqueue(t *testing.T) {
 func streamRouter(t *testing.T, hook *Hook) http.Handler {
 	t.Helper()
 	db := openTestDB(t)
-	if _, err := db.UpsertRun(store.UpsertRunParams{Entity: "local", Project: "demo", Name: "run"}); err != nil {
+	if _, err := db.UpsertRun(store.UpsertRunParams{Entity: "local", Project: "demo", Name: "run", Config: json.RawMessage(`{"save_steps":500}`)}); err != nil {
 		t.Fatal(err)
 	}
 	r := chi.NewRouter()
@@ -347,7 +347,7 @@ func TestHookRunIsolationAndOrder(t *testing.T) {
 		}
 	}()
 	push := func(id string, n int) {
-		s := &requestSnapshot{run: &store.Run{ID: id}, project: &store.Project{}}
+		s := &requestSnapshot{run: &store.Run{ID: id, Config: json.RawMessage(`{"save_steps":500}`)}, project: &store.Project{}}
 		h.enqueue(s, "output.log", fileStreamFile{Offset: n, Content: []string{"line"}})
 	}
 	push("busy", 10)
@@ -400,7 +400,7 @@ func TestReservedWorkerSkipsBlockedRunWithoutOvertaking(t *testing.T) {
 		}
 	}()
 	push := func(id string, offset int, line string) {
-		s := &requestSnapshot{run: &store.Run{ID: id}, project: &store.Project{}}
+		s := &requestSnapshot{run: &store.Run{ID: id, Config: json.RawMessage(`{"save_steps":500}`)}, project: &store.Project{}}
 		h.enqueue(s, "output.log", fileStreamFile{Offset: offset, Content: []string{line}})
 	}
 	big := strings.Repeat("A", hookSmallBatch+1)
@@ -480,7 +480,7 @@ func TestHookDrainDeadline(t *testing.T) {
 		}
 		h.Close()
 	}()
-	s := &requestSnapshot{run: &store.Run{ID: "r"}, project: &store.Project{}}
+	s := &requestSnapshot{run: &store.Run{ID: "r", Config: json.RawMessage(`{"save_steps":500}`)}, project: &store.Project{}}
 	push := func() { h.enqueue(s, "output.log", fileStreamFile{Content: []string{"queued"}}) }
 	push()
 	select {

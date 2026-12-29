@@ -76,6 +76,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			snapshot = &requestSnapshot{
 				receivedAt: receivedAt, userUID: entity, authSource: auth.SourceFromContext(r.Context()),
 				project: proj, run: run, complete: req.Complete, metadata: requestMetadata(r.Header),
+				config: h.Hook.projectConfig(run.Config),
+			}
+			if len(snapshot.config) == 0 {
+				snapshot.source = &configSource{lookup: h.Store.GetRunConfig}
 			}
 		}
 		h.Hook.enqueue(snapshot, filename, file)

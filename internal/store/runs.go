@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -235,6 +236,12 @@ func (db *DB) IncrReceivedHistoryCount(id string, delta int) {
 	if err != nil {
 		log.Printf("[store] IncrReceivedHistoryCount(%s, %d): %v", id, delta, err)
 	}
+}
+
+func (db *DB) GetRunConfig(ctx context.Context, id string) (json.RawMessage, error) {
+	var raw []byte
+	err := db.QueryRowContext(ctx, db.SQL(SQLSelectRunConfig), id).Scan(&raw)
+	return raw, err
 }
 
 func (db *DB) GetRun(id string) (*Run, error) {

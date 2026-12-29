@@ -103,7 +103,7 @@ func TestMySQLAllSQLStatements(t *testing.T) {
 		SQLSelectConsoleLines, SQLSelectDeletedRun, SQLSelectDeletedProject, SQLDeleteRunHard,
 		SQLDeleteProjectHard, SQLSelectOrphanProject, SQLCopyRunKeys, SQLSelectParentScalars,
 		SQLSelectParentHists, SQLMaxParentStep, SQLCountSysEvents, SQLCountConsLogs,
-		SQLActiveRunsEmpty, SQLRunSelectByID, SQLRunSelectByProject, SQLRunSelectFiltered,
+		SQLActiveRunsEmpty, SQLRunSelectByID, SQLRunSelectByProject, SQLRunSelectFiltered, SQLSelectRunConfig,
 		SQLDeleteScalarsBatch, SQLDeleteHistsBatch, SQLDeleteStepsBatch, SQLDeleteKeysBatch,
 		SQLDeleteSysEvBatch, SQLDeleteConsBatch, SQLDeleteFilesBatch, SQLDeleteArtsBatch,
 		SQLSelectDeletedRuns,

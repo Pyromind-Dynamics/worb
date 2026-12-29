@@ -92,6 +92,7 @@ const (
 	SQLInsertArtifact               SQLID = 132
 	SQLSelectArtifact               SQLID = 133
 	SQLCommitArtifact               SQLID = 134
+	SQLSelectRunConfig              SQLID = 135
 
 	SQLInsertScalarsPrefix    SQLID = 200
 	SQLInsertRunStepsPrefix   SQLID = 201
@@ -461,6 +462,7 @@ func loadSQLiteSQLs() {
 		SQLInsertForkedRun: `INSERT INTO runs (id, project_id, name, display_name, config, summary, state,
 			host, program, git_commit, tags, notes, group_name, job_type, sweep_name, fork_run_id, fork_step)
 			VALUES (?, ?, ?, ?, ?, '{}', 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		SQLSelectRunConfig: `SELECT config FROM runs WHERE id = ? AND deleted_at IS NULL`,
 		SQLRunSelectByID: `SELECT r.id, r.project_id, r.name, r.display_name, r.config, r.summary, r.state,
 			r.host, r.program, r.git_commit, r.tags, r.notes, r.group_name, r.job_type, r.sweep_name,
 			r.history_line_count, r.events_line_count, r.log_line_count, COALESCE(r.received_history_count, 0),
@@ -659,6 +661,7 @@ func loadMySQLSQLs() {
 		SQLInsertForkedRun: `INSERT INTO runs (id, project_id, name, display_name, config, summary, state,
 			host, program, git_commit, tags, notes, group_name, job_type, sweep_name, fork_run_id, fork_step)
 			VALUES (?, ?, ?, ?, ?, '{}', 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		SQLSelectRunConfig: `SELECT config FROM runs WHERE id = ? AND deleted_at IS NULL`,
 		SQLRunSelectByID: `SELECT r.id, r.project_id, r.name, r.display_name, r.config, r.summary, r.state,
 			r.host, r.program, r.git_commit, r.tags, r.notes, r.group_name, r.job_type, r.sweep_name,
 			r.history_line_count, r.events_line_count, r.log_line_count, COALESCE(r.received_history_count, 0),

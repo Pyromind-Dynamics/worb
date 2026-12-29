@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/sarna/worb/internal/auth"
+	"github.com/sarna/worb/internal/filestream"
 	"github.com/sarna/worb/internal/kafka"
 	"github.com/sarna/worb/internal/store"
 	"github.com/twmb/franz-go/pkg/kfake"
@@ -157,6 +159,7 @@ func TestClusterRequiredOnlyWithKafka(t *testing.T) {
 }
 
 func TestFileStreamKafka(t *testing.T) {
+	t.Setenv("WORB_KAFKA_CONFIG_FIELDS", "")
 	const topic = "worb_events_topic_pre_cn-east-1"
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(3, topic))
 	if err != nil {
@@ -265,7 +268,7 @@ func TestFileStreamKafka(t *testing.T) {
 				t.Fatalf("envelope: %s", msg.Value)
 			}
 			data := e["data"].(map[string]any)
-			if data["user_uid"] != "100001" || data["auth_source"] != "bearer" || data["complete"] != true || data["schema_version"] != float64(3) || len(data) != 8 {
+			if data["user_uid"] != "100001" || data["auth_source"] != "bearer" || data["complete"] != true || data["schema_version"] != float64(1) || len(data) != 8 {
 				t.Fatalf("identity: %v", data)
 			}
 			project := data["project"].(map[string]any)
@@ -274,7 +277,7 @@ func TestFileStreamKafka(t *testing.T) {
 				!reflect.DeepEqual(snapshot, map[string]any{"run_id": string(msg.Key), "run_name": "abc123"}) {
 				t.Fatalf("snapshot: %v", data)
 			}
-			if !reflect.DeepEqual(data["config"], map[string]any{"save_steps": float64(500), "eval_steps": float64(100)}) {
+			if !reflect.DeepEqual(data["config"], map[string]any{"save_steps": float64(500), "eval_steps": float64(100), "max_steps": float64(1000)}) {
 				t.Fatalf("config: %v", data["config"])
 			}
 			batch := data["batch"].(map[string]any)
@@ -351,5 +354,121 @@ func TestKafkaDropAfterTrimAlert(t *testing.T) {
 	monitor.notify(t.Context(), ok, "drop", false, 0)
 	if monitor.needsAlert(now.Add(22*time.Minute), stats, false) {
 		t.Fatal("duplicate notification")
+	}
+}
+
+type beforeBodyRead struct {
+	io.Reader
+	update func()
+}
+
+func (r *beforeBodyRead) Read(p []byte) (int, error) {
+	if r.update != nil {
+		r.update()
+		r.update = nil
+	}
+	return r.Reader.Read(p)
+}
+
+func postConfigRequest(t *testing.T, s *Server, path string, body io.Reader) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, path, body)
+	req.Header.Set("Authorization", "Bearer good-key")
+	req.Header.Set("X-Task-Id", "4421")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"errors"`) {
+		t.Fatalf("%s %d %s", path, rec.Code, rec.Body)
+	}
+}
+
+func TestConfigWaitBeforeEnqueue(t *testing.T) {
+	t.Setenv("WORB_KAFKA_CONFIG_FIELDS", "save_steps,custom")
+	s := newWriteAuthServer(t)
+	sent := make(chan kafka.Message, 3)
+	s.hook = filestream.NewHook(kafka.Route{}, func(m kafka.Message) { sent <- m })
+	defer s.hook.Close()
+	s.setupRoutes()
+	run, err := s.store.UpsertRun(store.UpsertRunParams{Entity: "1000000001", Project: "demo", Name: "train"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	custom := strings.Repeat("x", 2048)
+	body := &beforeBodyRead{Reader: strings.NewReader(`{"files":{"output.log":{"content":["start"]},"wandb-history.jsonl":{"content":["{}"]},"wandb-events.jsonl":{"content":["{}"]}}}`)}
+	body.update = func() {
+		payload, err := json.Marshal(map[string]any{
+			"query":     `mutation Update($id:String!,$cfg:JSONString!){upsertBucket(id:$id,project:"demo",name:"train",config:$cfg){bucket{id}}}`,
+			"variables": map[string]string{"id": run.ID, "cfg": `{"save_steps":{"value":500},"custom":"` + custom + `","ignored":1}`},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		postConfigRequest(t, s, "/graphql", bytes.NewReader(payload))
+	}
+	postConfigRequest(t, s, "/files/ignored/demo/train/file_stream", body)
+	for range 3 {
+		select {
+		case m := <-sent:
+			var event struct {
+				Data struct{ Config map[string]any }
+			}
+			if err := json.Unmarshal(m.Value, &event); err != nil {
+				t.Fatal(err)
+			}
+			if m.Key != run.ID || !reflect.DeepEqual(event.Data.Config, map[string]any{"save_steps": float64(500), "custom": custom}) {
+				t.Fatalf("stale config for %s", m.EventType)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("missed the update between GetRunByName and WAL admission")
+		}
+	}
+}
+
+func TestConfigWaitGraphQL(t *testing.T) {
+	t.Setenv("WORB_KAFKA_CONFIG_FIELDS", "")
+	s := newWriteAuthServer(t)
+	sent := make(chan kafka.Message, 3)
+	s.hook = filestream.NewHook(kafka.Route{}, func(m kafka.Message) { sent <- m })
+	defer s.hook.Close()
+	s.setupRoutes()
+	run, err := s.store.UpsertRun(store.UpsertRunParams{Entity: "1000000001", Project: "demo", Name: "train", Config: json.RawMessage(`{"_wandb":{}}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	postConfigRequest(t, s, "/files/ignored/demo/train/file_stream", strings.NewReader(`{"files":{"output.log":{"content":["start"]},"wandb-history.jsonl":{"content":["{}"]},"wandb-events.jsonl":{"content":["{}"]}}}`))
+	if len(sent) > 0 {
+		t.Fatal("published before config was saved")
+	}
+	body, err := json.Marshal(map[string]any{
+		"query":     `mutation Update($id:String!,$cfg:JSONString!){upsertBucket(id:$id,project:"demo",name:"train",config:$cfg){bucket{id}}}`,
+		"variables": map[string]string{"id": run.ID, "cfg": `{"save_steps":{"value":500},"eval_steps":null,"eval_strategy":"no","logging_steps":{"value":10},"max_steps":1000,"_wandb":{}}`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	postConfigRequest(t, s, "/graphql", bytes.NewReader(body))
+	expected := map[string]bool{"worb_history_metrics": true, "worb_console_log": true, "worb_system_metrics": true}
+	for len(expected) > 0 {
+		select {
+		case m := <-sent:
+			var event struct {
+				Metadata map[string]string
+				Data     struct{ Config map[string]any }
+			}
+			if err := json.Unmarshal(m.Value, &event); err != nil {
+				t.Fatal(err)
+			}
+			want := map[string]any{
+				"eval_steps": nil, "eval_strategy": "no", "save_steps": float64(500),
+				"logging_steps": float64(10), "max_steps": float64(1000),
+			}
+			if !expected[m.EventType] || m.Key != run.ID || event.Metadata["task_id"] != "4421" || !reflect.DeepEqual(event.Data.Config, want) {
+				t.Fatalf("unexpected %s key=%s metadata=%v config=%v", m.EventType, m.Key, event.Metadata, event.Data.Config)
+			}
+			delete(expected, m.EventType)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("no wakeup after upsert, pending %v", expected)
+		}
 	}
 }

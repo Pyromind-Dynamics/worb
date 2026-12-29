@@ -172,8 +172,8 @@ after its WAL append succeeds. It does not wait for fsync, SQL ingestion or
 Kafka delivery. Summary updates, artifact uploads and completion signals alone
 do not publish events.
 
-Each file batch produces at most one Kafka event. With `data.schema_version`
-set to `3`, all three event types use `{"encoding":"gzip+base64","payload":"..."}`
+Each file batch produces at most one Kafka event. All three event types set
+`data.schema_version` to `1` and use `{"encoding":"gzip+base64","payload":"..."}`
 for `data.batch.records`, even for a single row. Base64-decode the payload,
 decompress it with gzip, then parse the UTF-8 JSON array. The envelope and
 `data.batch.record_count` remain readable without decompressing the records.
@@ -214,15 +214,25 @@ Every event carries top-level `cluster` from this setting and `env` from
 
 Each event has a unique `message_id`. The envelope `topic` matches the Kafka
 topic. Use `data.run.run_id` as the Kafka partition key, including on retries.
-Version 3 removes the JSON fields `key`, `biz_code`, `batch.file_name` and
+The JSON payload omits `key`, `biz_code`, `batch.file_name` and
 `batch.offset`. `timestamp` is the assembly time in Unix seconds as a string.
 `received_at` is the UTC request
 time in RFC 3339 format. Consumers must retain the worb-specific fields
 `metadata` and `received_at` when decoding or retrying.
 `data` includes `user_uid`, `auth_source`, `complete`, and only the ID and name
-of each project and Run. The Run summary is excluded. `data.config` includes
-only the supplied `save_strategy`, `save_steps`, `eval_strategy` and
-`eval_steps` settings. Consumers can deduplicate
+of each project and Run. The Run summary is excluded.
+
+`WORB_KAFKA_CONFIG_FIELDS` selects the top-level Run settings included in
+`data.config` for all three event types. By default, worb selects
+`save_strategy,save_steps,eval_strategy,eval_steps,logging_steps,max_steps`.
+Set a comma-separated list of exact field names and restart worb to replace
+the defaults. Spaces around names, duplicates and empty entries are ignored.
+An unset or empty list uses the defaults. Only supplied fields are sent.
+If none are present when a Run starts sending batches, the hook waits up to
+30 seconds for any selected field, then sends with `config: {}` on timeout.
+An explicit `null` counts as present.
+
+Consumers can deduplicate
 retries by each decoded `record_id`, which includes the original line
 number, content digest, environment, cluster and run context. Retries in the
 same cluster keep the same ID. The same record in a different cluster gets a

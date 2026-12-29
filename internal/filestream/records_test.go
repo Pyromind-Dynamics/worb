@@ -130,7 +130,7 @@ func TestTrimSharedMetricMarker(t *testing.T) {
 			if err != nil || payload == nil || base64.StdEncoding.EncodedLen(len(payload)) > budget || p.trimmedRecords != 1 || p.trimmedFields != 2 {
 				t.Fatalf("records=%d fields=%d payload=%d err=%v", p.trimmedRecords, p.trimmedFields, len(payload), err)
 			}
-			envelope := map[string]any{"data": map[string]any{"schema_version": 3, "batch": eventBatch{Count: 1, Records: packedRecords{Encoding: "gzip+base64", Payload: payload}}}}
+			envelope := map[string]any{"data": map[string]any{"schema_version": 1, "batch": eventBatch{Count: 1, Records: packedRecords{Encoding: "gzip+base64", Payload: payload}}}}
 			value, err := json.Marshal(envelope)
 			if err != nil {
 				t.Fatal(err)

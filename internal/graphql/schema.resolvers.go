@@ -196,6 +196,9 @@ func (r *mutationResolver) UpsertBucket(ctx context.Context, input *UpsertBucket
 			return nil, fmt.Errorf("fork run: %w", err)
 		}
 
+		if r.OnRunConfig != nil {
+			r.OnRunConfig(run)
+		}
 		gqlRun := storeRunToGQL(run)
 		gqlRun.Project = &Project{
 			ID:   proj.ID,
@@ -218,6 +221,9 @@ func (r *mutationResolver) UpsertBucket(ctx context.Context, input *UpsertBucket
 		return nil, fmt.Errorf("upsert run: %w", err)
 	}
 
+	if r.OnRunConfig != nil && params.Config != nil {
+		r.OnRunConfig(run)
+	}
 	gqlRun := storeRunToGQL(run)
 	proj, _ := r.Store.GetProject(run.ProjectID)
 	if proj != nil {

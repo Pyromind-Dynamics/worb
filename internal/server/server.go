@@ -114,6 +114,9 @@ func (s *Server) setupRoutes() {
 		// Agent: 查询已有文件时用它现签 directUrl。没有对象存储时签名会失败，地址退回 upload 路径。
 		Sign: s.cloud.Sign,
 	}
+	if s.hook != nil {
+		gqlResolver.OnRunConfig = s.hook.RunConfigUpdated
+	}
 	gqlSrv := handler.NewDefaultServer(graphql.NewExecutableSchema(graphql.Config{Resolvers: gqlResolver}))
 	gqlSrv.SetErrorPresenter(func(ctx context.Context, err error) *gqlerror.Error {
 		gqlErr := gqlgraphql.DefaultErrorPresenter(ctx, err)

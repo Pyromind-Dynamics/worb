@@ -58,6 +58,8 @@ spec:
               value: "cn-east-1"
             - name: WORB_KAFKA_ENABLED
               value: "true"
+            - name: WORB_KAFKA_CONFIG_FIELDS
+              value: "save_strategy,save_steps,eval_strategy,eval_steps,logging_steps,max_steps"
             - name: KAFKA_BROKERS
               value: "kafka-portal.pyromind.ai:31011,kafka-portal.pyromind.ai:31012,kafka-portal.pyromind.ai:31013"
             # 可选：限制允许的 token 环境；不设置则不校验环境，便于多个门户共用。

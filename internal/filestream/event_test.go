@@ -27,7 +27,7 @@ func decodeRecords(t *testing.T, payload []byte) (eventBatch, []map[string]any) 
 		t.Fatal(err)
 	}
 	batch := e.Data.Batch
-	if e.Data.Version != 3 || batch.Records.Encoding != "gzip+base64" {
+	if e.Data.Version != 1 || batch.Records.Encoding != "gzip+base64" {
 		t.Fatalf("version=%d encoding=%q", e.Data.Version, batch.Records.Encoding)
 	}
 	r, err := gzip.NewReader(bytes.NewReader(batch.Records.Payload))
@@ -142,7 +142,7 @@ func TestTrimOnlyLargeValues(t *testing.T) {
 				t.Fatalf("messages=%d invalid=%d err=%v", len(messages), invalid, err)
 			}
 			if bytes.Contains(messages[0].Value, []byte(`"summary"`)) {
-				t.Fatal("v3 must omit the run summary")
+				t.Fatal("v1 must omit the run summary")
 			}
 			_, rows := decodeRecords(t, messages[0].Value)
 			if len(rows) != 3 || rows[0]["truncated"] != true || rows[1]["truncated"] != nil || rows[2]["truncated"] != nil {
@@ -224,7 +224,7 @@ func TestLargeSummaryDoesNotMultiplyMessages(t *testing.T) {
 	}
 }
 
-func TestV3Contract(t *testing.T) {
+func TestV1Contract(t *testing.T) {
 	run := &store.Run{ID: "r", Name: "train", State: "running", DisplayName: "old",
 		Config:  json.RawMessage(`{"save_strategy":{"desc":null,"value":"steps"},"eval_strategy":"epoch","save_steps":500,"eval_steps":{"value":100},"ignored":"private","_wandb":{}}`),
 		Summary: json.RawMessage(`{"secret":"private"}`)}
@@ -243,8 +243,8 @@ func TestV3Contract(t *testing.T) {
 		}
 		data := msg["data"].(map[string]any)
 		batch := data["batch"].(map[string]any)
-		if len(msg) != 10 || msg["key"] != nil || msg["biz_code"] != nil || len(data) != 8 || data["schema_version"] != float64(3) || len(batch) != 2 || batch["record_count"] != float64(1) {
-			t.Errorf("unexpected v3 keys or counts for %s", filename)
+		if len(msg) != 10 || msg["key"] != nil || msg["biz_code"] != nil || len(data) != 8 || data["schema_version"] != float64(1) || len(batch) != 2 || batch["record_count"] != float64(1) {
+			t.Errorf("unexpected v1 keys or counts for %s", filename)
 			continue
 		}
 		if !reflect.DeepEqual(data["run"], map[string]any{"run_id": "r", "run_name": "train"}) || !reflect.DeepEqual(data["project"], map[string]any{"project_id": "p", "project_name": "demo"}) || !reflect.DeepEqual(data["config"], map[string]any{"save_strategy": "steps", "eval_strategy": "epoch", "save_steps": float64(500), "eval_steps": float64(100)}) {

@@ -54,7 +54,7 @@ func (j batchJob) emit(route kafka.Route, send func(kafka.Message), drop func(st
 				"project_id": j.project.ID, "project_name": j.project.Name,
 			},
 			"run":    map[string]string{"run_id": j.run.ID, "run_name": j.run.Name},
-			"config": trainingConfig(j.run.Config),
+			"config": j.eventConfig(),
 			"batch":  &batch,
 		},
 	}
@@ -140,13 +140,23 @@ func numeric(raw json.RawMessage) bool {
 	return len(raw) > 0 && (raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9')
 }
 
-func trainingConfig(raw json.RawMessage) map[string]json.RawMessage {
+func (s *requestSnapshot) eventConfig() runConfig {
+	if s.config != nil {
+		return s.config
+	}
+	return configFieldsFromEnv().project(s.run.Config)
+}
+
+func (fields configFields) project(raw json.RawMessage) runConfig {
 	var config map[string]json.RawMessage
-	out := make(map[string]json.RawMessage, 4)
+	out := make(runConfig)
+	if len(raw) == 0 {
+		return out
+	}
 	if json.Unmarshal(raw, &config) != nil {
 		return out
 	}
-	for _, key := range []string{"save_strategy", "save_steps", "eval_strategy", "eval_steps"} {
+	for key := range fields {
 		field, ok := config[key]
 		if !ok {
 			continue
