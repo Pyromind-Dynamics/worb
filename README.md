@@ -171,8 +171,9 @@ drop. The reasons are `closing`, `global_record_limit`, `global_byte_limit`,
 `run_record_limit` and `run_byte_limit`. The log includes the count for that
 reason (`reason_count`) and the producer's total drops (`dropped`).
 The client requests acknowledgments from all in-sync replicas.
-Delivery logs include the message ID, topic, key,
-duration and outcome (`sent`, `failed`, `unknown` or `dropped`). Acknowledgments
+Delivery logs include the message ID, topic, first 128 characters of the
+key, duration and outcome (`sent`, `failed`, `unknown` or `dropped`). Kafka
+receives the full key for partitioning. Acknowledgments
 also include the partition and offset. A timeout can leave delivery uncertain.
 On shutdown the producer stops accepting messages and waits up to five seconds
 for submissions, client shutdown and delivery callbacks. The flush deadline
@@ -272,8 +273,11 @@ Four general workers and one worker reserved for inputs up to 64 KiB process
 different Runs concurrently. Batches for the same Run are handed to the
 producer in enqueue order.
 Overload or delivery failures can lose events without changing the upload
-response. On shutdown the hook drains for up to five seconds before the
-Kafka client flushes. It counts discarded queued batches as drops and
+response. With Kafka enabled, SIGTERM or SIGINT starts HTTP shutdown
+with a ten-second deadline. A timeout is reported as an HTTP shutdown
+failure. The hook then drains for up to five seconds before the Kafka
+client flushes. Repeated SIGTERM or SIGINT signals do not interrupt
+these steps. The hook counts discarded queued batches as drops and
 cancels unfinished encoding on timeout.
 Every 30 seconds the server checks for new failures, unknown outcomes,
 drops, truncations or at least 80% buffer usage by count or bytes.

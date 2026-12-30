@@ -200,7 +200,7 @@ func (p *Producer) Publish(m Message) {
 func (p *Producer) onDelivery(r *kgo.Record, err error, id, kind string, elapsed time.Duration) {
 	if err == nil {
 		p.sent.Add(1)
-		log.Printf("kafka: outcome=sent topic=%s env=%s cluster=%s message_id=%q event_type=%q key=%q partition=%d offset=%d send_duration_ms=%d",
+		log.Printf("kafka: outcome=sent topic=%s env=%s cluster=%s message_id=%q event_type=%q key=%.128q partition=%d offset=%d send_duration_ms=%d",
 			r.Topic, p.route.Env, p.route.Cluster, id, kind, r.Key, r.Partition, r.Offset, elapsed.Milliseconds())
 		return
 	}
@@ -222,7 +222,7 @@ func (p *Producer) onDelivery(r *kgo.Record, err error, id, kind string, elapsed
 	default:
 		p.unknown.Add(1)
 	}
-	log.Printf("kafka: outcome=%s topic=%s env=%s cluster=%s message_id=%q event_type=%q key=%q send_duration_ms=%d error_type=%T broker_code=%d",
+	log.Printf("kafka: outcome=%s topic=%s env=%s cluster=%s message_id=%q event_type=%q key=%.128q send_duration_ms=%d error_type=%T broker_code=%d",
 		outcome, r.Topic, p.route.Env, p.route.Cluster, id, kind, r.Key, elapsed.Milliseconds(), err, code)
 }
 

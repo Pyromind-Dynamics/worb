@@ -215,6 +215,12 @@ func (s *Server) setupRoutes() {
 }
 
 func (s *Server) Run() error {
+	ctx := context.Background()
+	if s.producer != nil {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+	}
 	defer s.producer.Close()
 	defer s.hook.Close()
 	if err := auth.Init(); err != nil {
@@ -243,26 +249,22 @@ func (s *Server) Run() error {
 	if !auth.Enforced() && !auth.HasLookup() {
 		log.Printf("WARNING: running in legacy no-auth mode (WORB_ALLOW_LEGACY_AUTH=true)")
 	}
-	// Agent: 端口被占用或地址无效时，先记下原因再把错误交回进程退出。
-	if err := s.listen(addr); err != nil {
-		return logStartup("listen", err)
-	}
-	return nil
+	return s.listen(ctx, addr)
 }
 
-func (s *Server) listen(addr string) error {
+func (s *Server) listen(ctx context.Context, addr string) error {
 	if s.producer == nil {
-		return http.ListenAndServe(addr, s.router)
+		return logStartup("listen", http.ListenAndServe(addr, s.router))
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	monitorCtx, cancel := context.WithCancel(ctx)
 	monitorDone := make(chan struct{})
 	go func() {
 		defer close(monitorDone)
-		s.checkBroker(ctx)
-		s.monitorKafka(ctx)
+		s.checkBroker(monitorCtx)
+		s.monitorKafka(monitorCtx)
 	}()
-	err := serveUntilStopped(ctx, &http.Server{Addr: addr, Handler: s.router})
-	stop()
+	err := serveUntilStopped(ctx, &http.Server{Addr: addr, Handler: s.router}, 10*time.Second)
+	cancel()
 	<-monitorDone
 	return err
 }
@@ -281,18 +283,18 @@ func (s *Server) checkBroker(ctx context.Context) {
 	}
 }
 
-func serveUntilStopped(ctx context.Context, srv *http.Server) error {
+func serveUntilStopped(ctx context.Context, srv *http.Server, shutdownTimeout time.Duration) error {
 	done := make(chan error, 1)
 	go func() { done <- srv.ListenAndServe() }()
 	select {
 	case err := <-done:
-		return err
+		return logStartup("listen", err)
 	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdown, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		if err := srv.Shutdown(shutdown); err != nil {
 			srv.Close()
-			return err
+			return fmt.Errorf("HTTP shutdown failed: %w", err)
 		}
 		return nil
 	}

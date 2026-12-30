@@ -166,12 +166,17 @@ func TestDeliveryErrors(t *testing.T) {
 	defer log.SetOutput(log.Writer())
 	log.SetOutput(&logs)
 	p := &Producer{route: Route{Env: "pre", Cluster: "cn-east-1", Topic: "events"}}
-	r := &kgo.Record{Topic: "events", Partition: 2, Offset: 123, Key: []byte("run"), Value: []byte("private-payload")}
+	prefix := strings.Repeat("界", 128)
+	key := prefix + "private-key-tail"
+	r := &kgo.Record{Topic: "events", Partition: 2, Offset: 123, Key: []byte(key), Value: []byte("private-payload")}
 	for _, err := range []error{nil, kgo.ErrMaxBuffered, kerr.MessageTooLarge, context.DeadlineExceeded, errors.New("private-error")} {
 		p.onDelivery(r, err, "message-1", "worb_console_log", 30*time.Millisecond)
 	}
 	if got := p.Stats(); got != (Stats{Delivered: 1, Dropped: 1, Failed: 1, Unknown: 2}) {
 		t.Fatalf("unexpected delivery stats: %+v", got)
+	}
+	if string(r.Key) != key || strings.Count(logs.String(), "key="+strconv.Quote(prefix)) != 5 {
+		t.Fatal("expected only the first 128 characters in every delivery log and an unchanged record key")
 	}
 	for _, want := range []string{"outcome=sent", "outcome=failed", "outcome=dropped", "outcome=unknown", "message-1", "partition=2 offset=123", "send_duration_ms=30", "broker_code=10"} {
 		if !strings.Contains(logs.String(), want) || strings.Contains(logs.String(), "private") {
