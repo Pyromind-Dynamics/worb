@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -112,6 +113,52 @@ func TestPublishByRunAndFlush(t *testing.T) {
 			t.Fatalf("unexpected record %d: %+v", i, r)
 		}
 	}
+}
+
+func TestPublishRejectionLogs(t *testing.T) {
+	var logs bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	p := &Producer{route: Route{Topic: "events"}, byRun: make(map[string]runUsage)}
+	msg := Message{ID: "message-1", Key: "A", Value: []byte("private-payload")}
+	var total uint64
+	check := func(reason string) {
+		t.Helper()
+		logs.Reset()
+		var wg sync.WaitGroup
+		for range 10 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 10 {
+					p.Publish(msg)
+				}
+			}()
+		}
+		wg.Wait()
+		total += 100
+		if got := p.Stats(); got != (Stats{Dropped: total}) {
+			t.Fatalf("%s: stats=%+v, want %d drops", reason, got, total)
+		}
+		out := logs.String()
+		if strings.Count(out, "outcome=dropped") != 2 || strings.Contains(out, "private-payload") {
+			t.Fatalf("%s: unexpected rejection logs: %s", reason, out)
+		}
+		if !strings.Contains(out, "reason="+reason+" reason_count=1 ") ||
+			!strings.Contains(out, "reason="+reason+" reason_count=100 dropped="+strconv.FormatUint(total, 10)+"\n") {
+			t.Fatalf("%s: missing sample or inconsistent counters: %s", reason, out)
+		}
+	}
+	p.byRun["A"] = runUsage{bytes: maxRunBytes}
+	check("run_byte_limit")
+	p.byRun["A"] = runUsage{records: maxRunRecords}
+	check("run_record_limit")
+	p.inFlightBytes = maxBufferedBytes
+	check("global_byte_limit")
+	p.inFlightRecords = maxBufferedRecords
+	check("global_record_limit")
+	p.drained = make(chan struct{})
+	check("closing")
 }
 
 func TestDeliveryErrors(t *testing.T) {
@@ -272,7 +319,7 @@ func TestInFlightRecordLimit(t *testing.T) {
 			t.Run(tc.name+"/"+order, func(t *testing.T) {
 				var p Producer
 				submit := func(key string) bool {
-					if !p.beginPublish(key, tc.size) {
+					if reason, _ := p.beginPublish(key, tc.size); reason != "" {
 						return false
 					}
 					p.submitting.Done()

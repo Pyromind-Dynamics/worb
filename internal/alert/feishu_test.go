@@ -34,6 +34,17 @@ func TestNotifyChecksFeishuResponse(t *testing.T) {
 		ok     bool
 	}{
 		{200, `{"code":0,"msg":"success"}`, true},
+		{200, `{"StatusCode":0,"StatusMessage":"success"}`, true},
+		{200, `{"StatusCode":9499,"StatusMessage":"private-details"}`, false},
+		{200, `{"code":0,"StatusCode":9499}`, true},
+		{200, `{"code":0,"StatusCode":"ignored"}`, true},
+		{200, `{"code":9499,"StatusCode":0}`, false},
+		{200, `{"code":"invalid","StatusCode":0}`, false},
+		{200, `{"code":null,"StatusCode":0}`, true},
+		{200, `{"StatusCode":null}`, false},
+		{200, `{"StatusCode":"0"}`, false},
+		{200, ``, false},
+		{201, `{"StatusCode":0}`, false},
 		{503, `{"code":0}`, false},
 		{200, `{"code":9499,"msg":"private-details"}`, false},
 		{200, `{}`, false},

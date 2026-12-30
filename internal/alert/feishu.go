@@ -112,10 +112,16 @@ func checkFeishuResponse(resp *http.Response) error {
 	const maxResponseBytes = 64 << 10
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	var result struct {
-		Code *int `json:"code"`
+		Code       *int            `json:"code"`
+		StatusCode json.RawMessage `json:"StatusCode"`
 	}
-	if err != nil || len(body) > maxResponseBytes || json.Unmarshal(body, &result) != nil || result.Code == nil {
+	if err != nil || len(body) > maxResponseBytes || json.Unmarshal(body, &result) != nil {
 		return errors.New("invalid webhook response")
+	}
+	if result.Code == nil {
+		if err := json.Unmarshal(result.StatusCode, &result.Code); err != nil || result.Code == nil {
+			return errors.New("invalid webhook response")
+		}
 	}
 	if *result.Code != 0 {
 		return fmt.Errorf("webhook returned code %d", *result.Code)

@@ -46,6 +46,7 @@ type Producer struct {
 	submitting      sync.WaitGroup
 	drained         chan struct{}
 	byRun           map[string]runUsage
+	rejections      map[string]uint64
 	inFlightRecords int
 	inFlightBytes   int
 	sent            atomic.Uint64
@@ -54,15 +55,29 @@ type Producer struct {
 	dropped         atomic.Uint64
 }
 
-func (p *Producer) beginPublish(key string, size int) bool {
+func (p *Producer) beginPublish(key string, size int) (reason string, count uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.drained != nil || p.inFlightRecords >= maxBufferedRecords || size > maxBufferedBytes-p.inFlightBytes {
-		return false
-	}
 	u := p.byRun[key]
-	if u.records >= maxRunRecords || size > maxRunBytes-u.bytes {
-		return false
+	switch {
+	case p.drained != nil:
+		reason = "closing"
+	case p.inFlightRecords >= maxBufferedRecords:
+		reason = "global_record_limit"
+	case size > maxBufferedBytes-p.inFlightBytes:
+		reason = "global_byte_limit"
+	case u.records >= maxRunRecords:
+		reason = "run_record_limit"
+	case size > maxRunBytes-u.bytes:
+		reason = "run_byte_limit"
+	}
+	if reason != "" {
+		if p.rejections == nil {
+			p.rejections = make(map[string]uint64)
+		}
+		p.dropped.Add(1)
+		p.rejections[reason]++
+		return reason, p.rejections[reason]
 	}
 	if p.byRun == nil {
 		p.byRun = make(map[string]runUsage)
@@ -73,7 +88,7 @@ func (p *Producer) beginPublish(key string, size int) bool {
 	p.inFlightRecords++
 	p.inFlightBytes += size
 	p.submitting.Add(1)
-	return true
+	return "", 0
 }
 
 func (p *Producer) release(key string, size int) {
@@ -166,8 +181,11 @@ func (p *Producer) Publish(m Message) {
 	}
 	key := m.Key
 	size := len(key) + len(m.Value)
-	if !p.beginPublish(key, size) {
-		p.dropped.Add(1)
+	if reason, count := p.beginPublish(key, size); reason != "" {
+		if count == 1 || count%100 == 0 {
+			log.Printf("kafka: outcome=dropped topic=%s message_id=%q key=%.128q bytes=%d reason=%s reason_count=%d dropped=%d",
+				p.route.Topic, m.ID, key, size, reason, count, p.dropped.Load())
+		}
 		return
 	}
 	defer p.submitting.Done()

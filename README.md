@@ -166,6 +166,10 @@ the delivery callback finishes. It allows up to 1,024 in-flight records and
 16 MiB of keys and values across all Runs. A single Run can use up to 1,008
 records and 15.5 MiB. If any limit would be exceeded, worb skips the message
 and counts the drop immediately.
+For each rejection reason, the producer logs the first drop and every 100th
+drop. The reasons are `closing`, `global_record_limit`, `global_byte_limit`,
+`run_record_limit` and `run_byte_limit`. The log includes the count for that
+reason (`reason_count`) and the producer's total drops (`dropped`).
 The client requests acknowledgments from all in-sync replicas.
 Delivery logs include the message ID, topic, key,
 duration and outcome (`sent`, `failed`, `unknown` or `dropped`). Acknowledgments
@@ -277,7 +281,9 @@ When configured, Kafka alerts
 go directly to the Feishu webhook with cumulative counters and routing details.
 `truncated_records` and `truncated_fields` count omissions in batches handed
 to the producer, separately from drops and delivery acknowledgments.
-Only HTTP 200 with JSON `code: 0` starts a ten-minute per-process cooldown.
+The ten-minute per-process cooldown starts only after HTTP 200 with a
+numeric JSON `code` of zero. If `code` is missing or null, worb checks the
+legacy `StatusCode` field for the same value.
 Truncation alerts and delivery alerts have independent cooldowns. Counter
 increases during a cooldown are reported on the next check after expiry.
 The monitor retries failures after one and then two seconds. A timeout may
