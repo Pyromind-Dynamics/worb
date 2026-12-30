@@ -337,8 +337,16 @@ func TestConfigWaitCacheFreshness(t *testing.T) {
 		h.enqueue(configSnapshot("same", raw), "output.log", f)
 		expectConfig(t, sent, "same", "output.log", raw)
 	}
+	before := configSnapshot("same", "{}")
+	before.configVersion = h.configVersion.Load()
+	before.receivedAt = time.Unix(0, 0).UTC()
 	h.RunConfigUpdated(configSnapshot("same", second).run)
-	h.enqueue(configSnapshot("same", "{}"), "output.log", f)
+	after := configSnapshot("same", "{}")
+	after.configVersion = h.configVersion.Load()
+	after.receivedAt = before.receivedAt
+	h.enqueue(before, "output.log", f)
+	expectConfig(t, sent, "same", "output.log", second)
+	h.enqueue(after, "output.log", f)
 	expectConfig(t, sent, "same", "output.log", "{}")
 	for i := range 2 * hookQueueSize {
 		h.RunConfigUpdated(configSnapshot(fmt.Sprint(i), first).run)

@@ -471,4 +471,22 @@ func TestConfigWaitGraphQL(t *testing.T) {
 			t.Fatalf("no wakeup after upsert, pending %v", expected)
 		}
 	}
+	if _, err := s.store.UpsertRun(store.UpsertRunParams{ID: run.ID, Config: json.RawMessage(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	postConfigRequest(t, s, "/files/ignored/demo/train/file_stream", strings.NewReader(`{"files":{"output.log":{"offset":1,"content":["after reset"]}}}`))
+	select {
+	case m := <-sent:
+		var event struct {
+			Data struct{ Config map[string]any }
+		}
+		if err := json.Unmarshal(m.Value, &event); err != nil {
+			t.Fatal(err)
+		}
+		if m.Key != run.ID || m.EventType != "worb_console_log" || event.Data.Config == nil || len(event.Data.Config) != 0 {
+			t.Fatalf("unexpected message after config reset: %s %s %v", m.Key, m.EventType, event.Data.Config)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("new upload waited again after config reset")
+	}
 }

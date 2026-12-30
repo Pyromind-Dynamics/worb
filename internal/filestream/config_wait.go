@@ -50,8 +50,12 @@ func (c runConfig) bytes() int {
 }
 
 type configNotice struct {
-	at     time.Time
-	config runConfig
+	version uint64
+	config  runConfig
+}
+
+func (h *Hook) newConfigNotice(config runConfig) configNotice {
+	return configNotice{version: h.configVersion.Add(1), config: config}
 }
 
 type configLookup func(context.Context, string) (json.RawMessage, error)
@@ -114,18 +118,18 @@ func (h *Hook) RunConfigUpdated(run *store.Run) {
 	if len(config) == 0 {
 		return
 	}
-	notice := configNotice{at: time.Now(), config: config}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
 		return
 	}
+	notice := h.newConfigNotice(config)
 	if len(run.ID) <= noticeIDLimit && config.bytes() <= configReserve {
 		h.recent.Add(run.ID, notice)
 	} else {
 		h.recent.Remove(run.ID)
 	}
-	h.resolveConfigLocked(run.ID, config)
+	h.resolveConfigLocked(run.ID, notice)
 }
 
 func (h *Hook) startConfigWait(id string) *time.Timer {
@@ -137,7 +141,7 @@ func (h *Hook) startConfigWait(id string) *time.Timer {
 			return
 		}
 		h.timeouts.Add(sha256.Sum256([]byte(id)), struct{}{})
-		h.resolveConfigLocked(id, nil)
+		h.resolveConfigLocked(id, configNotice{})
 	})
 	return timer
 }
@@ -176,13 +180,13 @@ func (h *Hook) readConfigs() {
 			current.cancel = nil
 			h.usage[id] = current
 			if len(config) > 0 {
-				h.resolveConfigLocked(id, config)
+				h.resolveConfigLocked(id, h.newConfigNotice(config))
 			}
 		}
 	}
 }
 
-func (h *Hook) resolveConfigLocked(id string, config runConfig) {
+func (h *Hook) resolveConfigLocked(id string, notice configNotice) {
 	u := h.usage[id]
 	if u.timer == nil {
 		return
@@ -194,11 +198,12 @@ func (h *Hook) resolveConfigLocked(id string, config runConfig) {
 		u.cancel()
 		u.cancel = nil
 	}
+	config := notice.config
 	n := config.bytes()
 	if u.bytes+n-configReserve > hookRunBytes || h.bytes+n-configReserve > hookBufferBytes {
 		n = 0
 	} else if n > 0 {
-		u.backfill = &configNotice{at: time.Now(), config: config}
+		u.backfill = &notice
 		for i := range h.queue {
 			job := &h.queue[i]
 			if job.run.ID == id {

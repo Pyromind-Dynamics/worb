@@ -29,15 +29,16 @@ const (
 )
 
 type requestSnapshot struct {
-	receivedAt time.Time
-	userUID    string
-	authSource string
-	project    *store.Project
-	run        *store.Run
-	complete   bool
-	metadata   map[string]any
-	config     runConfig
-	source     *configSource
+	receivedAt    time.Time
+	configVersion uint64
+	userUID       string
+	authSource    string
+	project       *store.Project
+	run           *store.Run
+	complete      bool
+	metadata      map[string]any
+	config        runConfig
+	source        *configSource
 }
 
 func (s *requestSnapshot) inputBytes() int {
@@ -80,6 +81,7 @@ type runUsage struct {
 
 type Hook struct {
 	usage           map[string]runUsage
+	configVersion   atomic.Uint64
 	recent          *lru.Cache[string, configNotice]
 	timeouts        *lru.Cache[[sha256.Size]byte, struct{}]
 	projections     *lru.Cache[[sha256.Size]byte, runConfig]
@@ -146,17 +148,17 @@ func (h *Hook) enqueue(snapshot *requestSnapshot, filename string, file fileStre
 	reserve := 0
 	shared := false
 	if len(s.config) > 0 && u.timer != nil {
-		h.resolveConfigLocked(id, s.config)
+		h.resolveConfigLocked(id, h.newConfigNotice(s.config))
 		u = h.usage[id]
 	} else if !h.closed && h.configWait > 0 && len(s.config) == 0 && u.timer == nil {
 		notice, known := h.recent.Get(id)
 		switch {
-		case u.backfill != nil && !s.receivedAt.After(u.backfill.at) && !notice.at.After(u.backfill.at):
+		case u.backfill != nil && s.configVersion < u.backfill.version && notice.version <= u.backfill.version:
 			s.config = u.backfill.config
 			shared = true
 		case s.source != nil && s.source.resolved != nil:
 			s.config = s.source.resolved
-		case known && !s.receivedAt.After(notice.at):
+		case known && s.configVersion < notice.version:
 			s.config = notice.config
 		case !known && u.bytes == 0 && h.shouldWait(snapshot.run):
 			reserve = configReserve
@@ -334,7 +336,7 @@ func (h *Hook) drain(ctx context.Context) {
 		h.closed = true
 		for id, u := range h.usage {
 			if u.timer != nil {
-				h.resolveConfigLocked(id, nil)
+				h.resolveConfigLocked(id, configNotice{})
 			}
 		}
 		h.recent.Purge()

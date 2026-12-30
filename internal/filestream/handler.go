@@ -34,6 +34,10 @@ type fileStreamFile struct {
 // ServeHTTP accepts a wandb file stream and stores it under the current user_id.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	receivedAt := time.Now().UTC()
+	var configVersion uint64
+	if h.Hook != nil {
+		configVersion = h.Hook.configVersion.Load()
+	}
 	// Agent: 不使用 URL 中的 entity，归属以 context 里的 user_id 为准。
 	entity := auth.EntityFromContext(r.Context())
 	project := chi.URLParam(r, "project")
@@ -74,7 +78,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if snapshot == nil {
 			snapshot = &requestSnapshot{
-				receivedAt: receivedAt, userUID: entity, authSource: auth.SourceFromContext(r.Context()),
+				receivedAt: receivedAt, configVersion: configVersion,
+				userUID: entity, authSource: auth.SourceFromContext(r.Context()),
 				project: proj, run: run, complete: req.Complete, metadata: requestMetadata(r.Header),
 				config: h.Hook.projectConfig(run.Config),
 			}
