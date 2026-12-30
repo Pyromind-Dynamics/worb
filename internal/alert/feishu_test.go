@@ -7,14 +7,15 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 )
 
 type offlineTransport struct{}
 
-func (offlineTransport) RoundTrip(*http.Request) (*http.Response, error) {
-	return nil, errors.New("offline")
+func (offlineTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return nil, errors.New("offline: " + req.URL.String())
 }
 
 type feishuResponse struct {
@@ -49,14 +50,29 @@ func TestNotifyChecksFeishuResponse(t *testing.T) {
 }
 
 func TestNotifyErrorDoesNotLogWebhook(t *testing.T) {
-	var logs bytes.Buffer
-	defer log.SetOutput(log.Writer())
-	log.SetOutput(&logs)
-	bot := &Feishu{url: "https://example.invalid/test-webhook-token", client: &http.Client{Transport: offlineTransport{}}}
-	if err := bot.Notify(context.Background(), "test"); err == nil {
-		t.Fatal("expected delivery error")
+	const webhook = "https://example.invalid/test-webhook-token"
+	for name, url := range map[string]string{"transport": webhook, "malformed": webhook + "/%zz"} {
+		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			defer log.SetOutput(log.Writer())
+			log.SetOutput(&logs)
+			bot := &Feishu{url: url, client: &http.Client{Transport: offlineTransport{}}}
+			err := bot.Notify(context.Background(), "test")
+			if err == nil || strings.Contains(err.Error(), "test-webhook-token") {
+				t.Fatal("expected a delivery error without the webhook")
+			}
+			if logs.Len() == 0 || strings.Contains(logs.String(), "test-webhook-token") {
+				t.Fatal("missing diagnostic or leaked webhook")
+			}
+		})
 	}
-	if logs.Len() == 0 || strings.Contains(logs.String(), "test-webhook-token") {
-		t.Fatal("missing diagnostic or leaked webhook")
+}
+
+func TestWebhookRequestErrorPreservesContext(t *testing.T) {
+	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+		err := webhookRequestError(&url.Error{Op: "Post", URL: "https://example.invalid/hidden", Err: cause})
+		if err != cause {
+			t.Fatal("expected only the context error")
+		}
 	}
 }

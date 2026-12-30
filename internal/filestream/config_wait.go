@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -14,11 +16,12 @@ import (
 )
 
 const (
-	noticeIDLimit    = 128
-	configReserve    = 1024
-	projectionBudget = hookQueueSize * configReserve
-	configReaders    = 2
-	timeoutHistory   = 4096
+	noticeIDLimit     = 128
+	configReserve     = 1024
+	projectionBudget  = hookQueueSize * configReserve
+	configReaders     = 2
+	lookupLogInterval = 30 * time.Second
+	timeoutHistory    = 4096
 )
 
 type runConfig map[string]json.RawMessage
@@ -146,6 +149,19 @@ func (h *Hook) startConfigWait(id string) *time.Timer {
 	return timer
 }
 
+func (h *Hook) recordLookupFailure(now time.Time, id string, err error) {
+	h.mu.Lock()
+	h.lookupFailures++
+	count := h.lookupFailures
+	if now.Before(h.nextLookupLog) {
+		h.mu.Unlock()
+		return
+	}
+	h.nextLookupLog = now.Add(lookupLogInterval)
+	h.mu.Unlock()
+	log.Printf("filestream: config lookup failed run_id=%.128q error_type=%T config_lookup_failures=%d", id, err, count)
+}
+
 func (h *Hook) readConfigs() {
 	defer h.workers.Done()
 	h.mu.Lock()
@@ -171,8 +187,12 @@ func (h *Hook) readConfigs() {
 		h.mu.Unlock()
 		raw, err := lookup(ctx, id)
 		var config runConfig
-		if err == nil && ctx.Err() == nil {
-			config = h.projectConfig(raw)
+		if ctx.Err() == nil {
+			if err == nil {
+				config = h.projectConfig(raw)
+			} else if !errors.Is(err, context.Canceled) {
+				h.recordLookupFailure(time.Now(), id, err)
+			}
 		}
 		cancel()
 		h.mu.Lock()

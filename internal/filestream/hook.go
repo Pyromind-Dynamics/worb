@@ -87,6 +87,8 @@ type Hook struct {
 	projections     *lru.Cache[[sha256.Size]byte, runConfig]
 	projectionBytes int
 	lookupReady     *sync.Cond
+	lookupFailures  uint64
+	nextLookupLog   time.Time
 	configWait      time.Duration
 	configFields    configFields
 	stop            chan struct{}
@@ -296,6 +298,12 @@ func (h *Hook) drop(reason string) {
 func (h *Hook) Dropped() uint64 { return h.dropped.Load() }
 
 func (h *Hook) InvalidMetrics() uint64 { return h.invalidMetrics.Load() }
+
+func (h *Hook) ConfigLookupFailures() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lookupFailures
+}
 
 func (h *Hook) countTrim(records, fields int) {
 	h.mu.Lock()

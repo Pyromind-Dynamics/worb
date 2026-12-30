@@ -78,13 +78,12 @@ func (f *Feishu) post(ctx context.Context, text string) error {
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.url, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return webhookRequestError(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := f.client.Do(req)
 	if err != nil {
-		log.Printf("feishu notify: error_type=%T", err)
-		return err
+		return webhookRequestError(err)
 	}
 	defer resp.Body.Close()
 	if err := checkFeishuResponse(resp); err != nil {
@@ -92,6 +91,18 @@ func (f *Feishu) post(ctx context.Context, text string) error {
 		return err
 	}
 	return nil
+}
+
+func webhookRequestError(err error) error {
+	log.Printf("feishu notify: error_type=%T", err)
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	default:
+		return errors.New("feishu webhook request failed")
+	}
 }
 
 func checkFeishuResponse(resp *http.Response) error {

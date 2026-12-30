@@ -1,10 +1,13 @@
 package filestream
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"reflect"
 	"strings"
 	"sync"
@@ -382,6 +385,56 @@ func TestConfigProjectionCache(t *testing.T) {
 	checkConfigDrain(t, h)
 }
 
+func TestConfigLookupFailure(t *testing.T) {
+	var logs bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	sent := make(chan kafka.Message, 1)
+	h := newHook(kafka.Route{}, func(m kafka.Message) { sent <- m }, 150*time.Millisecond)
+	defer h.Close()
+	var calls atomic.Int32
+	s := configSnapshot("pending", "{}")
+	s.source = &configSource{lookup: func(context.Context, string) (json.RawMessage, error) {
+		calls.Add(1)
+		return nil, errors.New("private database details")
+	}}
+	h.enqueue(s, "output.log", fileStreamFile{Content: []string{"hello"}})
+	expectConfig(t, sent, "pending", "output.log", "{}")
+	if h.shouldWait(s.run) {
+		t.Fatal("lookup error released the batch before the wait expired")
+	}
+	checkConfigDrain(t, h)
+	if calls.Load() != 1 || h.ConfigLookupFailures() != 1 || h.Dropped() != 0 {
+		t.Fatalf("calls=%d failures=%d dropped=%d", calls.Load(), h.ConfigLookupFailures(), h.Dropped())
+	}
+	if !strings.Contains(logs.String(), "config_lookup_failures=1") || strings.Contains(logs.String(), "private database details") {
+		t.Fatal("missing config lookup diagnostic or leaked database error")
+	}
+}
+
+func TestConfigLookupLogRateLimit(t *testing.T) {
+	var logs bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	h := &Hook{}
+	now := time.Now()
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.recordLookupFailure(now, "sample", context.DeadlineExceeded)
+		}()
+	}
+	wg.Wait()
+	h.recordLookupFailure(now.Add(lookupLogInterval-time.Nanosecond), "sample", context.DeadlineExceeded)
+	h.recordLookupFailure(now.Add(lookupLogInterval), "sample", context.DeadlineExceeded)
+	if h.ConfigLookupFailures() != 12 || strings.Count(logs.String(), "config_lookup_failures=") != 2 ||
+		!strings.Contains(logs.String(), "config_lookup_failures=12") {
+		t.Fatalf("failures=%d logs=%s", h.ConfigLookupFailures(), logs.String())
+	}
+}
+
 func TestConfigLookupDeadline(t *testing.T) {
 	t.Setenv("WORB_KAFKA_CONFIG_FIELDS", "save_steps")
 	sent := make(chan kafka.Message, 2)
@@ -425,6 +478,9 @@ func TestConfigLookupSharedAndCancelled(t *testing.T) {
 			calls.Add(1)
 			started <- id
 			<-ctx.Done()
+			if id == "0" {
+				return nil, ctx.Err()
+			}
 			return json.RawMessage(`{"save_steps":99}`), nil
 		}}
 		for range 3 {
@@ -456,6 +512,9 @@ func TestConfigLookupSharedAndCancelled(t *testing.T) {
 	}
 	next()
 	checkConfigDrain(t, h)
+	if h.ConfigLookupFailures() != 0 {
+		t.Fatal("cancelled lookups counted as failures")
+	}
 	if calls.Load() != configReaders+1 || len(sent) != 3*configReaders || h.Dropped() != 0 {
 		t.Fatalf("calls=%d remaining=%d drops=%d", calls.Load(), len(sent), h.Dropped())
 	}
