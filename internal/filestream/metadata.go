@@ -73,7 +73,7 @@ func validKey(key string) bool {
 
 func reservedHeader(key, value string) bool {
 	switch key {
-	case "real_ip", "request_id", "correlation_id", "trace_id", "cluster", "user_metadata", "cloud_trace_context",
+	case "real_ip", "request_id", "correlation_id", "trace_id", "cluster", "cloud_trace_context",
 		"forwarded", "original_forwarded_for", "request_start", "requested_with",
 		"http_method_override", "client_ip", "remote_user", "scheme", "original_uri", "original_url":
 		return true
