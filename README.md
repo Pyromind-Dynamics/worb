@@ -35,6 +35,15 @@ wandb.finish()
 
 Then visit `http://localhost:8080` to see the run with metrics charts.
 
+### Run link redirect
+
+`GET /{entity}/{project}/runs/{runName}` redirects directly to the Console training board run page
+`{ConsoleBaseURL}/training-board/runs/{run.ID}` without requiring a portal cookie (Console handles
+login itself). The Console origin is resolved from `WORB_CONSOLE_BASE_URL` / `CONSOLE_WEB_BASE_URL`,
+or from `APP_ENV` (`prod` → `https://console.pyromind.ai`, `pre` → `https://pre-console.pyromind.ai`,
+`pre2` → `https://pre2-console.pyromind.ai`). When none is configured the route falls back to the
+built-in worb `/runs/{run.ID}` page.
+
 ## Examples
 
 Run the example scripts in the `examples/` directory to see how things work:
