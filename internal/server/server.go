@@ -7,6 +7,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -122,6 +123,8 @@ func (s *Server) setupRoutes() {
 	// PUT stays exactly like master: uploads are attributed only by the API
 	// key resolved in Middleware (wandb clients never send the portal cookie).
 	r.Put("/files/upload/{token}", s.handleFileUpload)
+	// Agent: wandb 日志里的 run 链接需要支持无 cookie 直接访问，统一 302 到 Console 对应页面。
+	r.Get("/{entity}/{project}/runs/{runName}", s.wandbRunRedirect)
 	// Download may be reached from a logged-in browser through the portal
 	// proxy, which forwards only the cookie. Resolve it optionally to keep
 	// entity scoping; requests without a cookie keep master's token access.
@@ -181,7 +184,7 @@ func (s *Server) setupRoutes() {
 		r.Get("/perf.html", s.uiPerf)
 
 		r.Get("/{entity}/{project}", s.wandbProjectRedirect)
-		r.Get("/{entity}/{project}/runs/{runName}", s.wandbRunRedirect)
+		// Agent: run 链接重定向已移到鉴权组外，直接访问 worb 域名时无需 cookie。
 	})
 
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
@@ -825,6 +828,8 @@ func (s *Server) wandbProjectRedirect(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/projects/"+project.ID, http.StatusFound)
 }
 
+// wandbRunRedirect 将 wandb 风格的 run 链接重定向到 Console 对应的 run 页面；未配置 Console 地址时回退到 worb 内置页面。
+// wandbRunRedirect redirects wandb-style run links to the matching Console run page, falling back to the built-in worb UI when the Console origin is unset.
 func (s *Server) wandbRunRedirect(w http.ResponseWriter, r *http.Request) {
 	entity := chi.URLParam(r, "entity")
 	projectName := chi.URLParam(r, "project")
@@ -839,6 +844,15 @@ func (s *Server) wandbRunRedirect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "run not found", http.StatusNotFound)
 		return
 	}
+	// Agent: 优先跳转到 Console 的 Training Board run 页，使用内部 run.ID 而非 URL 里的短 name。
+	if base := consoleWebBaseURL(); base != "" {
+		// Agent: 禁止缓存重定向，避免中间层缓存过期目标地址。
+		w.Header().Set("Cache-Control", "no-store")
+		// Agent: run.ID 做路径转义，防止异常字符影响 Location。
+		http.Redirect(w, r, base+"/training-board/runs/"+url.PathEscape(run.ID), http.StatusFound)
+		return
+	}
+	// Agent: 本地或未配置环境保持原有 worb 内置页面跳转。
 	http.Redirect(w, r, "/runs/"+run.ID, http.StatusFound)
 }
 

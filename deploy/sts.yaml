@@ -54,6 +54,10 @@ spec:
               value: "mysql"
             - name: APP_ENV
               value: "prod"
+            # 可选：Console 根地址；不设置时按 APP_ENV（prod/pre/pre2）自动映射，
+            # wandb 日志里的 run 链接会 302 到 ${WORB_CONSOLE_BASE_URL}/training-board/runs/<run.ID>。
+            # - name: WORB_CONSOLE_BASE_URL
+            #   value: "https://console.pyromind.ai"
             # 可选：限制允许的 token 环境；不设置则不校验环境，便于多个门户共用。
             # - name: WORB_TOKEN_ENVS
             #   value: "prod,pre,pre2"
