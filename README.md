@@ -130,6 +130,161 @@ make
 | `--data` | `~/.worb` | Data directory for the database file and uploaded files |
 | `--db-engine` | `sqlite` | Database engine: `sqlite`, `turso`, or `duckdb` |
 
+## Kafka producer
+
+Kafka is off by default. To enable the producer, set these environment variables
+and restart worb.
+
+```sh
+export WORB_KAFKA_ENABLED=true
+export APP_ENV=pre
+export CLUSTER_REGION=cn-east-1
+export KAFKA_BROKERS=kafka-1:9092,kafka-2:9092
+```
+
+Set the broker list for this deployment and match the environment and cluster
+code of its Middleware instance. The producer resolves the topic at startup.
+
+| APP_ENV | CLUSTER_REGION | Topic |
+| --- | --- | --- |
+| prod | cn-east-1 | `worb_events_topic_cn-east-1` |
+| pre | cn-east-1 | `worb_events_topic_pre_cn-east-1` |
+| pre2 | us-west-2 | `worb_events_topic_pre2_us-west-2` |
+
+Other environments also include the environment suffix to isolate them from
+production. Unset `WORB_KAFKA_TOPIC` for automatic routing. If present, it
+must contain a complete, non-empty topic name and overrides automatic routing.
+Existing deployments with a manual override keep sending to that topic.
+
+Use a dedicated, pre-created topic and a trusted network with plaintext Kafka
+listeners. Invalid settings stop startup when Kafka is enabled. A three-second
+background probe checks broker connectivity only. An unavailable broker logs a
+warning and does not block HTTP startup. The client reconnects on demand.
+
+The producer reserves capacity before copying a message and releases it when
+the delivery callback finishes. It allows up to 1,024 in-flight records and
+16 MiB of keys and values across all Runs. A single Run can use up to 1,008
+records and 15.5 MiB. If any limit would be exceeded, worb skips the message
+and counts the drop immediately.
+The client requests acknowledgments from all in-sync replicas.
+Delivery logs include the message ID, topic, key,
+duration and outcome (`sent`, `failed`, `unknown` or `dropped`). Acknowledgments
+also include the partition and offset. A timeout can leave delivery uncertain.
+On shutdown the producer stops accepting messages and waits up to five seconds
+for submissions, client shutdown and delivery callbacks. The flush deadline
+is four seconds from the start of producer shutdown. On timeout worb logs
+pending record and byte counts. Late callbacks still release their capacity.
+There is no disk replay.
+
+With Kafka enabled, `file_stream` queues each non-empty file batch
+after its WAL append succeeds. It does not wait for fsync, SQL ingestion or
+Kafka delivery. Summary updates, artifact uploads and completion signals alone
+do not publish events.
+
+Each file batch produces at most one Kafka event. All three event types set
+`data.schema_version` to `1` and use `{"encoding":"gzip+base64","payload":"..."}`
+for `data.batch.records`, even for a single row. Base64-decode the payload,
+decompress it with gzip, then parse the UTF-8 JSON array. The envelope and
+`data.batch.record_count` remain readable without decompressing the records.
+Use `event_type` to identify the file and the first decoded `line_num` to find
+the starting line. Blank lines are skipped. Invalid metric records
+(including arrays and `null`) count toward both `invalid_metrics` and `dropped`.
+
+The serialized Kafka value, including the envelope, is limited to 512 KiB.
+Only when the compressed batch exceeds this limit does worb replace large
+log lines or individual metric values with `[Omit]`. It ranks values across
+the batch by their original byte length, largest first. Ties follow input
+row order, then metric key order. The size calculation includes the shared
+truncation marker once per row. Several metrics can share this cost even
+when replacing any one metric on its own would increase the row size.
+The first eight candidates are tried individually. After that, worb doubles
+the number of omitted fields at each check and narrows a fitting range
+with up to ten more checks. Every candidate batch is checked against the
+actual compressed size. Gzip sizes can fluctuate, so grouped checks can
+omit extra fields or skip a fitting intermediate result. Console rows are
+encoded directly into gzip without retaining the expanded JSON array.
+
+Affected records carry `truncated: true` and `truncated_fields`, a list containing
+`"line"` for logs or the exact keys inside `metrics` for metrics. A literal
+`[Omit]` outside that list is user data. IDs, line numbers and steps are preserved.
+If the event still exceeds the limit, worb counts one batch drop and sends
+no partial event. The WAL and upload response are unchanged.
+
+| File | Event type | Record fields |
+| --- | --- | --- |
+| `wandb-history.jsonl` | `worb_history_metrics` | `metrics`, `wandb_step`, `step`, `step_source` |
+| `output.log` | `worb_console_log` | `line` |
+| `wandb-events.jsonl` | `worb_system_metrics` | `metrics` |
+
+Each cluster runs its own worb. Set `CLUSTER_REGION` to the same cluster code
+as its Middleware deployment. Kafka requires a non-empty value on startup.
+Every event carries top-level `cluster` from this setting and `env` from
+`APP_ENV` (default `local`). The `X-Cluster` request header is ignored.
+
+Each event has a unique `message_id`. The envelope `topic` matches the Kafka
+topic. Use `data.run.run_id` as the Kafka partition key, including on retries.
+The JSON payload omits `key`, `biz_code`, `batch.file_name` and
+`batch.offset`. `timestamp` is the assembly time in Unix seconds as a string.
+`received_at` is the UTC request
+time in RFC 3339 format. Consumers must retain the worb-specific fields
+`metadata` and `received_at` when decoding or retrying.
+`data` includes `user_uid`, `auth_source`, `complete`, and only the ID and name
+of each project and Run. The Run summary is excluded.
+
+`WORB_KAFKA_CONFIG_FIELDS` selects the top-level Run settings included in
+`data.config` for all three event types. By default, worb selects
+`save_strategy,save_steps,eval_strategy,eval_steps,logging_steps,max_steps`.
+Set a comma-separated list of exact field names and restart worb to replace
+the defaults. Spaces around names, duplicates and empty entries are ignored.
+An unset or empty list uses the defaults. Only supplied fields are sent.
+If none are present when a Run starts sending batches, the hook waits up to
+30 seconds for any selected field, then sends with `config: {}` on timeout.
+An explicit `null` counts as present.
+
+Consumers can deduplicate
+retries by each decoded `record_id`, which includes the original line
+number, content digest, environment, cluster and run context. Retries in the
+same cluster keep the same ID. The same record in a different cluster gets a
+different ID. A missing `train/global_step` gives a
+null training step.
+
+Top-level `metadata` defaults to `{}`. `X-Task-Id`, `X-Node-Code` and
+`X-User-Id` are strings. Each is omitted if it exceeds 1 KiB.
+Other eligible headers such as `X-Experiment-Id`
+become snake_case fields such as `experiment_id` (8 KiB total business header
+budget). Only values prefixed with `json:` are decoded as JSON. Malformed,
+duplicate and known proxy, SDK or credential headers are skipped. Headers
+are untrusted labels. Do not use them for authorization or put secrets in
+custom headers, config, metrics or logs.
+
+The hook allows 256 waiting batches and 16 MiB of estimated input across all
+Runs, including metadata and the project and Run snapshots for each batch.
+A single Run can use up to 240 waiting slots and 15.5 MiB. A worker frees
+a slot when it takes a batch and releases the input budget when it finishes
+processing the batch. Both the hook and the producer check global and per-Run
+limits independently. Two Runs can fill all capacity in either order. A third
+Run can use capacity as soon as it becomes available.
+Four general workers and one worker reserved for inputs up to 64 KiB process
+different Runs concurrently. Batches for the same Run are handed to the
+producer in enqueue order.
+Overload or delivery failures can lose events without changing the upload
+response. On shutdown the hook drains for up to five seconds before the
+Kafka client flushes. It counts discarded queued batches as drops and
+cancels unfinished encoding on timeout.
+Every 30 seconds the server checks for new failures, unknown outcomes,
+drops, truncations or at least 80% buffer usage by count or bytes.
+When configured, Kafka alerts
+go directly to the Feishu webhook with cumulative counters and routing details.
+`truncated_records` and `truncated_fields` count omissions in batches handed
+to the producer, separately from drops and delivery acknowledgments.
+Only HTTP 200 with JSON `code: 0` starts a ten-minute per-process cooldown.
+Truncation alerts and delivery alerts have independent cooldowns. Counter
+increases during a cooldown are reported on the next check after expiry.
+The monitor retries failures after one and then two seconds. A timeout may
+lead to a duplicate notification. After three failed attempts, new failures
+or a new backlog can trigger another alert. A continuously high backlog alone
+does not restart exhausted retries.
+
 ## Portal JWT auth
 
 The Portal Console proxy forwards the portal `auth_token` cookie to worb.

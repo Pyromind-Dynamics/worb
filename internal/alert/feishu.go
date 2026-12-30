@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -80,12 +83,31 @@ func (f *Feishu) post(ctx context.Context, text string) error {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := f.client.Do(req)
 	if err != nil {
-		log.Printf("feishu notify: %v", err)
+		log.Printf("feishu notify: error_type=%T", err)
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		log.Printf("feishu notify status %d", resp.StatusCode)
+	if err := checkFeishuResponse(resp); err != nil {
+		log.Printf("feishu notify: %v", err)
+		return err
+	}
+	return nil
+}
+
+func checkFeishuResponse(resp *http.Response) error {
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP status %d", resp.StatusCode)
+	}
+	const maxResponseBytes = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	var result struct {
+		Code *int `json:"code"`
+	}
+	if err != nil || len(body) > maxResponseBytes || json.Unmarshal(body, &result) != nil || result.Code == nil {
+		return errors.New("invalid webhook response")
+	}
+	if *result.Code != 0 {
+		return fmt.Errorf("webhook returned code %d", *result.Code)
 	}
 	return nil
 }

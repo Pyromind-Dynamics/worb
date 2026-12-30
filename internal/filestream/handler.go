@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/sarna/worb/internal/auth"
@@ -17,6 +18,7 @@ import (
 
 type Handler struct {
 	Store *store.DB
+	Hook  *Hook
 }
 
 type fileStreamRequest struct {
@@ -33,6 +35,11 @@ type fileStreamFile struct {
 // ServeHTTP 接收 wandb 指标流，并把数据记到当前 user_id 名下。
 // ServeHTTP accepts a wandb file stream and stores it under the current user_id.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	receivedAt := time.Now().UTC()
+	var configVersion uint64
+	if h.Hook != nil {
+		configVersion = h.Hook.configVersion.Load()
+	}
 	// Agent: 不使用 URL 中的 entity，归属以 context 里的 user_id 为准。
 	entity := auth.EntityFromContext(r.Context())
 	project := chi.URLParam(r, "project")
@@ -66,6 +73,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Agent: 入库前按收到的字节输出原始 URL 和原始 JSON，不拆字段。
 	logReceivedParams(r, body)
 
+	var snapshot *requestSnapshot
+	afterWAL := func(filename string, file fileStreamFile) {
+		if h.Hook == nil || len(file.Content) == 0 {
+			return
+		}
+		if snapshot == nil {
+			snapshot = &requestSnapshot{
+				receivedAt: receivedAt, configVersion: configVersion,
+				userUID: entity, authSource: auth.SourceFromContext(r.Context()),
+				project: proj, run: run, complete: req.Complete, metadata: requestMetadata(r.Header),
+				config: h.Hook.projectConfig(run.Config),
+			}
+			if len(snapshot.config) == 0 {
+				snapshot.source = &configSource{lookup: h.Store.GetRunConfig}
+			}
+		}
+		h.Hook.enqueue(snapshot, filename, file)
+	}
 	for filename, file := range req.Files {
 		switch {
 		case filename == "wandb-history.jsonl":
@@ -89,6 +114,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if len(batch) > 0 {
+				afterWAL(filename, file)
 				log.Printf("[filestream] history batch: offset=%d lines=%d steps=%d..%d", file.Offset, len(batch), batch[0].Step, batch[len(batch)-1].Step)
 				h.Store.IncrReceivedHistoryCount(run.ID, len(batch))
 			}
@@ -123,6 +149,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "WAL full", http.StatusServiceUnavailable)
 				return
 			}
+			if len(batch) > 0 {
+				afterWAL(filename, file)
+			}
 
 		case filename == "output.log":
 			var batch []struct {
@@ -141,6 +170,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "WAL full", http.StatusServiceUnavailable)
 				return
 			}
+			afterWAL(filename, file)
 		}
 	}
 
