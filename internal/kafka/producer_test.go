@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -114,17 +115,71 @@ func TestPublishByRunAndFlush(t *testing.T) {
 	}
 }
 
+func TestPublishRejectionLogs(t *testing.T) {
+	var logs bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	p := &Producer{route: Route{Topic: "events"}, byRun: make(map[string]runUsage)}
+	msg := Message{ID: "message-1", Key: "A", Value: []byte("private-payload")}
+	var total uint64
+	check := func(reason string) {
+		t.Helper()
+		logs.Reset()
+		var wg sync.WaitGroup
+		for range 10 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 10 {
+					p.Publish(msg)
+				}
+			}()
+		}
+		wg.Wait()
+		total += 100
+		if got := p.Stats(); got != (Stats{Dropped: total}) {
+			t.Fatalf("%s: stats=%+v, want %d drops", reason, got, total)
+		}
+		out := logs.String()
+		if strings.Count(out, "outcome=dropped") != 2 || strings.Contains(out, "private-payload") {
+			t.Fatalf("%s: unexpected rejection logs: %s", reason, out)
+		}
+		if !strings.Contains(out, "reason="+reason+" reason_count=1 ") ||
+			!strings.Contains(out, "reason="+reason+" reason_count=100 dropped="+strconv.FormatUint(total, 10)+"\n") {
+			t.Fatalf("%s: missing sample or inconsistent counters: %s", reason, out)
+		}
+	}
+	msg.Key = ""
+	check("invalid_record")
+	msg.Key = "A"
+	p.byRun["A"] = runUsage{bytes: maxRunBytes}
+	check("run_byte_limit")
+	p.byRun["A"] = runUsage{records: maxRunRecords}
+	check("run_record_limit")
+	p.inFlightBytes = maxBufferedBytes
+	check("global_byte_limit")
+	p.inFlightRecords = maxBufferedRecords
+	check("global_record_limit")
+	p.drained = make(chan struct{})
+	check("closing")
+}
+
 func TestDeliveryErrors(t *testing.T) {
 	var logs bytes.Buffer
 	defer log.SetOutput(log.Writer())
 	log.SetOutput(&logs)
 	p := &Producer{route: Route{Env: "pre", Cluster: "cn-east-1", Topic: "events"}}
-	r := &kgo.Record{Topic: "events", Partition: 2, Offset: 123, Key: []byte("run"), Value: []byte("private-payload")}
+	prefix := strings.Repeat("界", 128)
+	key := prefix + "private-key-tail"
+	r := &kgo.Record{Topic: "events", Partition: 2, Offset: 123, Key: []byte(key), Value: []byte("private-payload")}
 	for _, err := range []error{nil, kgo.ErrMaxBuffered, kerr.MessageTooLarge, context.DeadlineExceeded, errors.New("private-error")} {
 		p.onDelivery(r, err, "message-1", "worb_console_log", 30*time.Millisecond)
 	}
 	if got := p.Stats(); got != (Stats{Delivered: 1, Dropped: 1, Failed: 1, Unknown: 2}) {
 		t.Fatalf("unexpected delivery stats: %+v", got)
+	}
+	if string(r.Key) != key || strings.Count(logs.String(), "key="+strconv.Quote(prefix)) != 5 {
+		t.Fatal("expected only the first 128 characters in every delivery log and an unchanged record key")
 	}
 	for _, want := range []string{"outcome=sent", "outcome=failed", "outcome=dropped", "outcome=unknown", "message-1", "partition=2 offset=123", "send_duration_ms=30", "broker_code=10"} {
 		if !strings.Contains(logs.String(), want) || strings.Contains(logs.String(), "private") {
@@ -152,6 +207,61 @@ type closingDeliveries struct {
 }
 
 func (d *closingDeliveries) OnClientClosed(*kgo.Client) { close(d.closed) }
+
+type blockedDeliveryLog struct {
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (w blockedDeliveryLog) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("message_id=\"blocked-log\"")) {
+		close(w.started)
+		<-w.resume
+	}
+	return len(b), nil
+}
+
+func TestReleaseBeforeDeliveryLog(t *testing.T) {
+	d := &closingDeliveries{closed: make(chan struct{})}
+	d.resume = make(chan struct{})
+	close(d.resume)
+	client, err := kgo.NewClient(kgo.MaxBufferedBytes(1), kgo.WithHooks(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Producer{client: client, route: Route{Topic: "events"}}
+	w := blockedDeliveryLog{make(chan struct{}), make(chan struct{})}
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(w)
+	defer p.Close()
+	resume := sync.OnceFunc(func() { close(w.resume) })
+	defer resume()
+	p.Publish(Message{Key: "A", ID: "blocked-log", Value: []byte("123")})
+	select {
+	case <-w.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("delivery log did not start")
+	}
+	assertProducerEmpty(t, p)
+	returned := make(chan struct{})
+	go func() { p.Close(); close(returned) }()
+	select {
+	case <-d.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client did not close")
+	}
+	select {
+	case <-returned:
+		t.Fatal("close returned while delivery log was blocked")
+	case <-time.After(20 * time.Millisecond):
+	}
+	resume()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("close did not finish after logging")
+	}
+}
 
 func TestClosePendingCallback(t *testing.T) {
 	for _, name := range []string{"drain", "timeout"} {
@@ -272,7 +382,7 @@ func TestInFlightRecordLimit(t *testing.T) {
 			t.Run(tc.name+"/"+order, func(t *testing.T) {
 				var p Producer
 				submit := func(key string) bool {
-					if !p.beginPublish(key, tc.size) {
+					if reason, _ := p.beginPublish(key, tc.size); reason != "" {
 						return false
 					}
 					p.submitting.Done()
@@ -304,6 +414,25 @@ func TestInFlightRecordLimit(t *testing.T) {
 				}
 				assertProducerEmpty(t, &p)
 			})
+		}
+	}
+}
+
+func TestRouteWarnsOnlyForImplicitLocal(t *testing.T) {
+	t.Setenv("CLUSTER_REGION", "cn-east-1")
+	t.Setenv("WORB_KAFKA_TOPIC", "events")
+	var logs bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	for _, env := range []string{"", "  ", "local"} {
+		t.Setenv("APP_ENV", env)
+		logs.Reset()
+		got, err := RouteFromEnv()
+		if err != nil || got.Env != "local" || got.Topic != "events" {
+			t.Fatalf("env=%q route=%+v err=%v", env, got, err)
+		}
+		if strings.Contains(logs.String(), "WARNING: APP_ENV") != (env != "local") {
+			t.Errorf("env=%q logs=%s", env, logs.String())
 		}
 	}
 }

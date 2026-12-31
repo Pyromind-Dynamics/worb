@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"log"
 	"slices"
 	"sync"
@@ -87,6 +88,8 @@ type Hook struct {
 	projections     *lru.Cache[[sha256.Size]byte, runConfig]
 	projectionBytes int
 	lookupReady     *sync.Cond
+	lookupFailures  uint64
+	nextLookupLog   time.Time
 	configWait      time.Duration
 	configFields    configFields
 	stop            chan struct{}
@@ -104,6 +107,7 @@ type Hook struct {
 	trimmedFields   uint64
 	dropped         atomic.Uint64
 	invalidMetrics  atomic.Uint64
+	encodeFailures  atomic.Uint64
 }
 
 func NewHook(route kafka.Route, publish func(kafka.Message)) *Hook {
@@ -267,10 +271,8 @@ func (h *Hook) process(smallOnly bool) {
 		if !ok {
 			return
 		}
-		if err := job.emit(h.route, h.publish, h.drop); err == context.Canceled {
-			h.drop("shutdown timeout")
-		} else if err != nil {
-			h.drop("encoding failed")
+		if err := job.emit(h.route, h.publish, h.drop); err != nil {
+			h.dropEmitError(job, err)
 		}
 		h.mu.Lock()
 		delete(h.busy, job.run.ID)
@@ -279,6 +281,19 @@ func (h *Hook) process(smallOnly bool) {
 			h.ready.Broadcast()
 		}
 		h.mu.Unlock()
+	}
+}
+
+func (h *Hook) dropEmitError(job batchJob, err error) {
+	if errors.Is(err, context.Canceled) {
+		h.drop("shutdown timeout")
+		return
+	}
+	total := h.dropped.Add(1)
+	n := h.encodeFailures.Add(1)
+	if n == 1 || n%100 == 0 {
+		log.Printf("filestream: event dropped (encoding failed), topic=%s run_id=%.128q file=%.128q error_type=%T encoding_failures=%d dropped=%d",
+			h.route.Topic, job.run.ID, job.filename, err, n, total)
 	}
 }
 
@@ -296,6 +311,12 @@ func (h *Hook) drop(reason string) {
 func (h *Hook) Dropped() uint64 { return h.dropped.Load() }
 
 func (h *Hook) InvalidMetrics() uint64 { return h.invalidMetrics.Load() }
+
+func (h *Hook) ConfigLookupFailures() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lookupFailures
+}
 
 func (h *Hook) countTrim(records, fields int) {
 	h.mu.Lock()

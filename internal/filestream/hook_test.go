@@ -1,9 +1,11 @@
 package filestream
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -18,10 +20,44 @@ import (
 	"github.com/sarna/worb/internal/store"
 )
 
+func TestHookEncodingFailureLogs(t *testing.T) {
+	var logs bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	h := newHook(kafka.Route{Topic: "events"}, func(kafka.Message) { t.Error("invalid payload sent") }, 0)
+	h.drop("buffer full")
+	snapshot := &requestSnapshot{
+		run: &store.Run{ID: "run-1"}, project: &store.Project{},
+		metadata: map[string]any{"field": json.RawMessage("private-value")},
+	}
+	for range 100 {
+		h.enqueue(snapshot, "output.log", fileStreamFile{Content: []string{"private-line"}})
+	}
+	h.Close()
+	out := logs.String()
+	if h.Dropped() != 101 || strings.Count(out, "encoding failed") != 2 || strings.Contains(out, "private") {
+		t.Fatalf("dropped=%d logs=%s", h.Dropped(), out)
+	}
+	for _, field := range []string{`run_id="run-1"`, `file="output.log"`, "error_type=*json.MarshalerError", "encoding_failures=100"} {
+		if !strings.Contains(out, field) {
+			t.Errorf("missing %q: %s", field, out)
+		}
+	}
+}
+
+func TestHookWrappedCancellation(t *testing.T) {
+	h := &Hook{}
+	h.dropEmitError(batchJob{}, fmt.Errorf("stopped: %w", context.Canceled))
+	if h.Dropped() != 1 || h.encodeFailures.Load() != 0 {
+		t.Fatal("wrapped cancellation counted as an encoding failure")
+	}
+}
+
 func TestRequestMetadata(t *testing.T) {
 	headers := http.Header{
 		"x-task-id": {"123"}, "X-User-Id": {"42"}, "X-Node-Code": {"json:raw"},
-		"X-Task_Id": {"injected"}, "X-Not--Valid": {"ignored"},
+		"X-User-Metadata": {`json:{"task_id":"biz","score":3}`},
+		"X-Task_Id":       {"injected"}, "X-Not--Valid": {"ignored"},
 		"X-Repeat": {"one", "two"}, "X-CASE": {"A"}, "x-case": {"B"},
 		"X-Experiment-Id": {"1234"}, "X-Enabled": {"json:false"}, "X-Values": {"json:[null,1]"},
 		"X-Label": {`json:"json:5"`}, "X-Empty": {`json:""`}, "X-Broken": {"json:[}"},
@@ -41,7 +77,8 @@ func TestRequestMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]any{"task_id": "123", "user_id": "42", "node_code": "json:raw", "experiment_id": "1234",
-		"enabled": false, "values": []any{nil, float64(1)}, "label": "json:5", "empty": "", "null": nil,
+		"user_metadata": map[string]any{"task_id": "biz", "score": float64(3)},
+		"enabled":       false, "values": []any{nil, float64(1)}, "label": "json:5", "empty": "", "null": nil,
 		"author": "team", "cloud_region": "east", "token_count": float64(512)}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("metadata: %s", data)

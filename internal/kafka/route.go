@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"errors"
+	"log"
 	"os"
 	"regexp"
 	"strings"
@@ -23,6 +24,7 @@ type Route struct {
 func RouteFromEnv() (Route, error) {
 	env := strings.TrimSpace(os.Getenv("APP_ENV"))
 	if env == "" {
+		log.Print("kafka: WARNING: APP_ENV is unset or blank, using local")
 		env = "local"
 	}
 	cluster := strings.TrimSpace(os.Getenv("CLUSTER_REGION"))

@@ -1,9 +1,42 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 )
+
+func TestGetRunConfigMissingOrDeleted(t *testing.T) {
+	db := setupTestDB(t)
+	if _, err := db.EnsureProject("local", "config-read"); err != nil {
+		t.Fatal(err)
+	}
+	run, err := db.UpsertRun(UpsertRunParams{
+		Entity: "local", Project: "config-read", Name: "r1", Config: json.RawMessage(`{"steps":10}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := db.GetRunConfig(t.Context(), run.ID)
+	var config map[string]int
+	if err != nil || json.Unmarshal(raw, &config) != nil || config["steps"] != 10 {
+		t.Fatalf("live run: config=%s err=%v", raw, err)
+	}
+	if err := db.DeleteRun(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{run.ID, "missing"} {
+		if raw, err := db.GetRunConfig(t.Context(), id); err != nil || raw != nil {
+			t.Errorf("absent run %q: config=%s err=%v", id, raw, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := db.GetRunConfig(ctx, run.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation lost: %v", err)
+	}
+}
 
 // TestCoreReads 确认 run、指标和文件能从库里读回。设置了 WORB_MYSQL_HOST 时走 MySQL，否则走 SQLite。
 // TestCoreReads checks that a run, its metrics, and its files can be read back. It uses MySQL when WORB_MYSQL_HOST is set, otherwise SQLite.
