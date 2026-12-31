@@ -9,10 +9,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	gqlgraphql "github.com/99designs/gqlgen/graphql"
 	"github.com/99designs/gqlgen/graphql/handler"
@@ -25,6 +28,7 @@ import (
 	"github.com/sarna/worb/internal/filestore"
 	"github.com/sarna/worb/internal/filestream"
 	"github.com/sarna/worb/internal/graphql"
+	"github.com/sarna/worb/internal/kafka"
 	"github.com/sarna/worb/internal/logerr"
 	"github.com/sarna/worb/internal/objectstore"
 	"github.com/sarna/worb/internal/store"
@@ -40,12 +44,14 @@ type Config struct {
 }
 
 type Server struct {
-	config Config
-	store  *store.DB
-	files  *filestore.Store
-	cloud  *filecloud.Pipeline
-	alerts alert.Notifier
-	router *chi.Mux
+	config   Config
+	store    *store.DB
+	files    *filestore.Store
+	cloud    *filecloud.Pipeline
+	alerts   alert.Notifier
+	producer *kafka.Producer
+	hook     *filestream.Hook
+	router   *chi.Mux
 }
 
 // New 打开存储并接上按 wandb key 换 user_id 的 gRPC 客户端。
@@ -70,17 +76,28 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, logStartup("object store", err)
 	}
+	producer, err := kafka.OpenFromEnv()
+	if err != nil {
+		db.Close()
+		return nil, logStartup("kafka", err)
+	}
+	var hook *filestream.Hook
+	if producer != nil {
+		hook = filestream.NewHook(producer.Route(), producer.Publish)
+	}
 	alerts := alert.New("/etc/secrets")
 	pipe := filecloud.Start(db, cloudClient, alerts, cfg.DataDir, os.Getenv("OBJECT_STORE"))
 	// Agent: DeleteRun、DeleteProject 和 purge 都通过这个回调把软删文件送进删除队列。
 	db.SetFileDeleteNotify(pipe.EnqueueDelete)
 
 	s := &Server{
-		config: cfg,
-		store:  db,
-		files:  fs,
-		cloud:  pipe,
-		alerts: alerts,
+		config:   cfg,
+		store:    db,
+		files:    fs,
+		cloud:    pipe,
+		alerts:   alerts,
+		producer: producer,
+		hook:     hook,
 	}
 	s.setupRoutes()
 	return s, nil
@@ -97,6 +114,9 @@ func (s *Server) setupRoutes() {
 		Store: s.store,
 		// Agent: 查询已有文件时用它现签 directUrl。没有对象存储时签名会失败，地址退回 upload 路径。
 		Sign: s.cloud.Sign,
+	}
+	if s.hook != nil {
+		gqlResolver.OnRunConfig = s.hook.RunConfigUpdated
 	}
 	gqlSrv := handler.NewDefaultServer(graphql.NewExecutableSchema(graphql.Config{Resolvers: gqlResolver}))
 	gqlSrv.SetErrorPresenter(func(ctx context.Context, err error) *gqlerror.Error {
@@ -117,7 +137,7 @@ func (s *Server) setupRoutes() {
 	r.Handle("/graphql", graphql.BaseURLMiddleware(gqlSrv))
 	r.Handle("/playground", playground.Handler("worb", "/graphql"))
 
-	fsHandler := &filestream.Handler{Store: s.store}
+	fsHandler := &filestream.Handler{Store: s.store, Hook: s.hook}
 	r.Post("/files/{entity}/{project}/{run}/file_stream", fsHandler.ServeHTTP)
 
 	// PUT stays exactly like master: uploads are attributed only by the API
@@ -195,6 +215,14 @@ func (s *Server) setupRoutes() {
 }
 
 func (s *Server) Run() error {
+	ctx := context.Background()
+	if s.producer != nil {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+	}
+	defer s.producer.Close()
+	defer s.hook.Close()
 	if err := auth.Init(); err != nil {
 		return logStartup("portal jwt", err)
 	}
@@ -221,11 +249,55 @@ func (s *Server) Run() error {
 	if !auth.Enforced() && !auth.HasLookup() {
 		log.Printf("WARNING: running in legacy no-auth mode (WORB_ALLOW_LEGACY_AUTH=true)")
 	}
-	// Agent: 端口被占用或地址无效时，先记下原因再把错误交回进程退出。
-	if err := http.ListenAndServe(addr, s.router); err != nil {
-		return logStartup("listen", err)
+	return s.listen(ctx, addr)
+}
+
+func (s *Server) listen(ctx context.Context, addr string) error {
+	if s.producer == nil {
+		return logStartup("listen", http.ListenAndServe(addr, s.router))
 	}
-	return nil
+	monitorCtx, cancel := context.WithCancel(ctx)
+	monitorDone := make(chan struct{})
+	go func() {
+		defer close(monitorDone)
+		s.checkBroker(monitorCtx)
+		s.monitorKafka(monitorCtx)
+	}()
+	err := serveUntilStopped(ctx, &http.Server{Addr: addr, Handler: s.router}, 10*time.Second)
+	cancel()
+	<-monitorDone
+	return err
+}
+
+func (s *Server) checkBroker(ctx context.Context) {
+	probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	err := s.producer.Ping(probe)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		log.Printf("kafka: broker check failed, will reconnect on publish (error_type=%T)", err)
+	} else {
+		log.Print("kafka: broker check passed")
+	}
+}
+
+func serveUntilStopped(ctx context.Context, srv *http.Server, shutdownTimeout time.Duration) error {
+	done := make(chan error, 1)
+	go func() { done <- srv.ListenAndServe() }()
+	select {
+	case err := <-done:
+		return logStartup("listen", err)
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(shutdown); err != nil {
+			srv.Close()
+			return fmt.Errorf("HTTP shutdown failed: %w", err)
+		}
+		return nil
+	}
 }
 
 // logStartup 把启动失败的检查项和原因打到标准错误，再把同一错误交回调用方。
