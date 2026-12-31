@@ -149,6 +149,9 @@ func TestPublishRejectionLogs(t *testing.T) {
 			t.Fatalf("%s: missing sample or inconsistent counters: %s", reason, out)
 		}
 	}
+	msg.Key = ""
+	check("invalid_record")
+	msg.Key = "A"
 	p.byRun["A"] = runUsage{bytes: maxRunBytes}
 	check("run_byte_limit")
 	p.byRun["A"] = runUsage{records: maxRunRecords}
@@ -204,6 +207,61 @@ type closingDeliveries struct {
 }
 
 func (d *closingDeliveries) OnClientClosed(*kgo.Client) { close(d.closed) }
+
+type blockedDeliveryLog struct {
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (w blockedDeliveryLog) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("message_id=\"blocked-log\"")) {
+		close(w.started)
+		<-w.resume
+	}
+	return len(b), nil
+}
+
+func TestReleaseBeforeDeliveryLog(t *testing.T) {
+	d := &closingDeliveries{closed: make(chan struct{})}
+	d.resume = make(chan struct{})
+	close(d.resume)
+	client, err := kgo.NewClient(kgo.MaxBufferedBytes(1), kgo.WithHooks(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Producer{client: client, route: Route{Topic: "events"}}
+	w := blockedDeliveryLog{make(chan struct{}), make(chan struct{})}
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(w)
+	defer p.Close()
+	resume := sync.OnceFunc(func() { close(w.resume) })
+	defer resume()
+	p.Publish(Message{Key: "A", ID: "blocked-log", Value: []byte("123")})
+	select {
+	case <-w.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("delivery log did not start")
+	}
+	assertProducerEmpty(t, p)
+	returned := make(chan struct{})
+	go func() { p.Close(); close(returned) }()
+	select {
+	case <-d.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client did not close")
+	}
+	select {
+	case <-returned:
+		t.Fatal("close returned while delivery log was blocked")
+	case <-time.After(20 * time.Millisecond):
+	}
+	resume()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("close did not finish after logging")
+	}
+}
 
 func TestClosePendingCallback(t *testing.T) {
 	for _, name := range []string{"drain", "timeout"} {
@@ -356,6 +414,25 @@ func TestInFlightRecordLimit(t *testing.T) {
 				}
 				assertProducerEmpty(t, &p)
 			})
+		}
+	}
+}
+
+func TestRouteWarnsOnlyForImplicitLocal(t *testing.T) {
+	t.Setenv("CLUSTER_REGION", "cn-east-1")
+	t.Setenv("WORB_KAFKA_TOPIC", "events")
+	var logs bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	for _, env := range []string{"", "  ", "local"} {
+		t.Setenv("APP_ENV", env)
+		logs.Reset()
+		got, err := RouteFromEnv()
+		if err != nil || got.Env != "local" || got.Topic != "events" {
+			t.Fatalf("env=%q route=%+v err=%v", env, got, err)
+		}
+		if strings.Contains(logs.String(), "WARNING: APP_ENV") != (env != "local") {
+			t.Errorf("env=%q logs=%s", env, logs.String())
 		}
 	}
 }

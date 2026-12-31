@@ -1,9 +1,11 @@
 package filestream
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -17,6 +19,39 @@ import (
 	"github.com/sarna/worb/internal/kafka"
 	"github.com/sarna/worb/internal/store"
 )
+
+func TestHookEncodingFailureLogs(t *testing.T) {
+	var logs bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&logs)
+	h := newHook(kafka.Route{Topic: "events"}, func(kafka.Message) { t.Error("invalid payload sent") }, 0)
+	h.drop("buffer full")
+	snapshot := &requestSnapshot{
+		run: &store.Run{ID: "run-1"}, project: &store.Project{},
+		metadata: map[string]any{"field": json.RawMessage("private-value")},
+	}
+	for range 100 {
+		h.enqueue(snapshot, "output.log", fileStreamFile{Content: []string{"private-line"}})
+	}
+	h.Close()
+	out := logs.String()
+	if h.Dropped() != 101 || strings.Count(out, "encoding failed") != 2 || strings.Contains(out, "private") {
+		t.Fatalf("dropped=%d logs=%s", h.Dropped(), out)
+	}
+	for _, field := range []string{`run_id="run-1"`, `file="output.log"`, "error_type=*json.MarshalerError", "encoding_failures=100"} {
+		if !strings.Contains(out, field) {
+			t.Errorf("missing %q: %s", field, out)
+		}
+	}
+}
+
+func TestHookWrappedCancellation(t *testing.T) {
+	h := &Hook{}
+	h.dropEmitError(batchJob{}, fmt.Errorf("stopped: %w", context.Canceled))
+	if h.Dropped() != 1 || h.encodeFailures.Load() != 0 {
+		t.Fatal("wrapped cancellation counted as an encoding failure")
+	}
+}
 
 func TestRequestMetadata(t *testing.T) {
 	headers := http.Header{

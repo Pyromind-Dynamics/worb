@@ -44,6 +44,7 @@ type Producer struct {
 	close           sync.Once
 	mu              sync.Mutex
 	submitting      sync.WaitGroup
+	callbacks       sync.WaitGroup
 	drained         chan struct{}
 	byRun           map[string]runUsage
 	rejections      map[string]uint64
@@ -58,8 +59,11 @@ type Producer struct {
 func (p *Producer) beginPublish(key string, size int) (reason string, count uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	valueBytes := size - len(key)
 	u := p.byRun[key]
 	switch {
+	case key == "" || valueBytes <= 0 || valueBytes > MaxMessageBytes:
+		reason = "invalid_record"
 	case p.drained != nil:
 		reason = "closing"
 	case p.inFlightRecords >= maxBufferedRecords:
@@ -104,9 +108,6 @@ func (p *Producer) release(key string, size int) {
 	}
 	p.inFlightRecords--
 	p.inFlightBytes -= size
-	if p.drained != nil && p.inFlightRecords == 0 {
-		close(p.drained)
-	}
 }
 
 type Stats struct {
@@ -174,11 +175,6 @@ func (p *Producer) Publish(m Message) {
 	if p == nil {
 		return
 	}
-	if m.Key == "" || len(m.Value) == 0 || len(m.Value) > MaxMessageBytes {
-		log.Printf("kafka: outcome=dropped topic=%s message_id=%q reason=invalid_record bytes=%d dropped=%d",
-			p.route.Topic, m.ID, len(m.Value), p.dropped.Add(1))
-		return
-	}
 	key := m.Key
 	size := len(key) + len(m.Value)
 	if reason, count := p.beginPublish(key, size); reason != "" {
@@ -191,8 +187,10 @@ func (p *Producer) Publish(m Message) {
 	defer p.submitting.Done()
 	record := &kgo.Record{Topic: p.route.Topic, Key: []byte(key), Value: bytes.Clone(m.Value)}
 	id, kind, start := m.ID, m.EventType, time.Now()
+	p.callbacks.Add(1)
 	p.client.TryProduce(context.Background(), record, func(r *kgo.Record, err error) {
-		defer p.release(key, size)
+		defer p.callbacks.Done()
+		p.release(key, size)
 		p.onDelivery(r, err, id, kind, time.Since(start))
 	})
 }
@@ -254,30 +252,24 @@ func (p *Producer) closeWithin(timeout time.Duration) {
 		defer stopFlush()
 		p.mu.Lock()
 		p.drained = make(chan struct{})
-		if p.inFlightRecords == 0 {
-			close(p.drained)
-		}
 		p.mu.Unlock()
 
-		closed := make(chan struct{})
 		go func() {
-			defer close(closed)
 			p.submitting.Wait()
 			if err := p.client.Flush(flushCtx); err != nil {
 				log.Printf("kafka: flush incomplete, buffered=%d", p.client.BufferedProduceRecords())
 			}
 			p.client.Close()
+			p.callbacks.Wait()
+			close(p.drained)
 		}()
-		for _, done := range []<-chan struct{}{closed, p.drained} {
-			select {
-			case <-done:
-			case <-ctx.Done():
-				p.mu.Lock()
-				records, size := p.inFlightRecords, p.inFlightBytes
-				p.mu.Unlock()
-				log.Printf("kafka: shutdown timeout topic=%s pending_records=%d pending_bytes=%d", p.route.Topic, records, size)
-				return
-			}
+		select {
+		case <-p.drained:
+		case <-ctx.Done():
+			p.mu.Lock()
+			records, size := p.inFlightRecords, p.inFlightBytes
+			p.mu.Unlock()
+			log.Printf("kafka: shutdown timeout topic=%s pending_records=%d pending_bytes=%d", p.route.Topic, records, size)
 		}
 	})
 }
