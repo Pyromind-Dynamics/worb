@@ -225,14 +225,23 @@ func TestLargeSummaryDoesNotMultiplyMessages(t *testing.T) {
 }
 
 func TestV1Contract(t *testing.T) {
+	t.Setenv("WORB_KAFKA_CONFIG_FIELDS", "")
 	run := &store.Run{ID: "r", Name: "train", State: "running", DisplayName: "old",
 		Config:  json.RawMessage(`{"save_strategy":{"desc":null,"value":"steps"},"eval_strategy":"epoch","save_steps":500,"eval_steps":{"value":100},"ignored":"private","_wandb":{}}`),
 		Summary: json.RawMessage(`{"secret":"private"}`)}
+	snapshot := &requestSnapshot{
+		project: &store.Project{ID: "p", Name: "demo", Entity: "u"}, run: run,
+		userUID: "user", metadata: map[string]any{"user_id": "other"},
+	}
+	file := fileStreamFile{Offset: 23, Content: []string{" ", `{"n":42}`}}
+	route := kafka.Route{Env: "pre", Cluster: "east", Topic: "t"}
 	for filename, kind := range eventTypes {
-		j := batchJob{requestSnapshot: &requestSnapshot{project: &store.Project{ID: "p", Name: "demo", Entity: "u"}, run: run, userUID: "user", metadata: map[string]any{"user_id": "other"}}, filename: filename, file: fileStreamFile{Offset: 23, Content: []string{" ", `{"n":42}`}}}
 		var msgs []kafka.Message
-		if err := j.emit(kafka.Route{Env: "pre", Cluster: "east", Topic: "t"}, func(m kafka.Message) { msgs = append(msgs, m) }, func(s string) { t.Error(s) }); err != nil {
-			t.Fatal(err)
+		h := NewHook(route, func(m kafka.Message) { msgs = append(msgs, m) })
+		h.enqueue(snapshot, filename, file)
+		h.Close()
+		if h.Dropped() != 0 {
+			t.Fatalf("unexpected drops for %s: %d", filename, h.Dropped())
 		}
 		if len(msgs) != 1 || msgs[0].Key != "r" || msgs[0].EventType != kind {
 			t.Fatal("wrong routing")
@@ -251,7 +260,8 @@ func TestV1Contract(t *testing.T) {
 			t.Errorf("unexpected project, run or config for %s", filename)
 		}
 		_, rs := decodeRecords(t, msgs[0].Value)
-		if rs[0]["line_num"] != float64(24) || rs[0]["truncated_fields"] != nil || rs[0]["record_id"] != j.recordID("pre", "east", 24, j.file.Content[1]) {
+		j := batchJob{requestSnapshot: snapshot, filename: filename}
+		if rs[0]["line_num"] != float64(24) || rs[0]["truncated_fields"] != nil || rs[0]["record_id"] != j.recordID(route.Env, route.Cluster, 24, file.Content[1]) {
 			t.Error("unexpected record identity")
 		}
 	}
